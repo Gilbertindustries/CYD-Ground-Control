@@ -1,0 +1,16 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"name": "GCScyd",
+			"path": "GCScyd"
+		},
+		{
+			"name": "GCScyd",
+			"path": "../../Documents/PlatformIO/Projects/GCScyd"
+		}
+	],
+	"settings": {}
+}

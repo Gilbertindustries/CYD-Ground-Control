@@ -1,0 +1,54 @@
+# HT-CT62 (ESP32-C3FN4, 4 MB) - Meshtastic / RocketView dual boot
+#   pio run -e esp32-c3-ct62-launcher -t upload
+#
+# Three app slots, one of which (factory) is the selector.  Sizes are driven by
+# the ACTUAL stock Meshtastic binary for this module:
+#   firmware-heltec-ht62-esp32c3-sx1262-<ver>.bin        2,116,848 B  (2.019 MB)
+#   littlefs-heltec-ht62-esp32c3-sx1262-<ver>.bin        1,048,576 B  (1.000 MB)
+# Both come out of firmware-esp32c3-<ver>.zip on the Meshtastic releases page.
+#
+# The two application LABELS deliberately match Meshtastic's own partition table
+# (app = ota_0, flashApp = ota_1, spiffs).  Only the labels matter to Meshtastic -
+# its OTA code looks for "flashApp" by name - while the SUBTYPES are what the boot
+# loader and esp_ota_set_boot_partition() use, and our launcher looks slots up by
+# subtype too.  So matching the names costs nothing and removes a whole class of
+# "partition not found" failure inside the stock binary.
+#
+# spiffs is deliberately kept at Meshtastic's stock offset (0x300000) AND size
+# (1 MB) so their prebuilt filesystem image can be flashed unchanged.  The label
+# must stay "spiffs" - that is what Meshtastic's table calls it and what its
+# mount code looks up; naming it "littlefs" also makes gen_esp32part warn, since
+# that is a subtype name.
+#
+# Sizes are the result of an actual build, not a guess.  An Arduino-ESP32 C3
+# launcher that links esp_ota_ops + Preferences + the USB CDC console comes to
+# 330,776 B, so factory cannot be 320 KB (327,680) - it overflowed by 3,096 B.
+# factory is therefore 0x060000 = 384 KB.
+#
+# !! Every APP partition must start on a 64 KB boundary.  A 352 KB (0x58000)
+# factory looked fine but put ota_0 at 0x68000 and gen_esp32part rejected it:
+#   "Partition ota_0 invalid: Offset 0x68000 is not aligned to 0x10000"
+# So app offsets AND sizes are all multiples of 0x10000 here (data partitions
+# only need 4 KB alignment, which is why spiffs can be 1 MB at 0x300000).
+#
+# Where each slot's headroom went:
+#   factory  384 KB  - launcher 330,776 B               ->  62.4 KB spare
+#   ota_0    2.125MB - stock meshtastic 2,116,848 B     -> 108.8 KB spare
+#   ota_1    448 KB  - rocketview (ours, so trim-able)
+#   spiffs   1 MB    - stock, unchanged
+# If rocketview overflows its 448 KB, take 128 KB back from spiffs (it will
+# reformat) - that is the only slack left, a 4 MB part holding a 2.019 MB
+# meshtastic image is simply tight.
+#
+#   flash order:  launcher -> factory (this build)
+#                 meshtastic -> ota_0   (stock .bin at 0x060000)
+#                 rocketview -> ota_1   (built from src/rocketview/ct62-rx)
+#                 littlefs  -> 0x300000 (optional, stock image)
+#
+# Name,    Type, SubType, Offset,   Size,     Flags
+nvs,       data, nvs,     0x009000, 0x005000,
+otadata,   data, ota,     0x00e000, 0x002000,
+factory,   app,  factory, 0x010000, 0x060000,
+app,       app,  ota_0,   0x070000, 0x220000,
+flashApp,  app,  ota_1,   0x290000, 0x070000,
+spiffs,    data, spiffs,  0x300000, 0x100000,

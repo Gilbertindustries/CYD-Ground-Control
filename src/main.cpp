@@ -90,7 +90,7 @@ static constexpr float BATT_EMPTY = 3.30f;
 
 // ---------------- screens ---------------------------------------------------
 enum Screen { SCR_SPLASH, SCR_WIFI, SCR_KEYS, SCR_HUD, SCR_MENU, SCR_NET, SCR_PARAMS, SCR_CMDS, SCR_MAP,
-              SCR_TLM, SCR_LEDS, SCR_NUM, SCR_PTUNE, SCR_PALL, SCR_KNOWN, SCR_SETTINGS, SCR_INFO, SCR_MSC };
+              SCR_TLM, SCR_LEDS, SCR_NUM, SCR_PTUNE, SCR_PALL, SCR_KNOWN, SCR_SETTINGS, SCR_INFO, SCR_MESH, SCR_MESHLOG, SCR_MESHLOGO, SCR_MSC };
 
 // telemetry source (menu-switchable; persisted in NVS)
 enum TlmSource { TLM_CRSF = 0, TLM_MSP = 1, TLM_MAVLINK = 2 };
@@ -292,6 +292,45 @@ static uint32_t linkLastMs = 0;
 static bool linkSeen = false, linkUpShown = false, linkHbSeen = false;
 static char rxLine[256]; static uint8_t rxLen = 0; static bool rxOverflow = false; static int linkPos = 0;
 
+// ---- Meshtastic tab (fed by the S3 over the link, "msh:" lines) -------------
+// The CYD never talks to the radio: the S3 runs the Meshtastic proto handshake
+// and forwards what it found (see src/gcsio-fw/gcsio_main.cpp).
+//   msh:boot,<stage>   off|launcher|mesh|link|config|ready|fail
+//   msh:info,<node>,<fw>,<cnt>            our node num, firmware, nodedb count
+//   msh:node,<num>,<short>,<snr>,<hop>,<fav>
+//   msh:end,<cnt>
+static char     mshStage[14] = "off";
+static char     mshNode[12]  = "";      // radio's node number, hex
+static char     mshFw[24]    = "";      // firmware version
+static int      mshCount     = 0;       // nodedb count the S3 reported
+#define MSH_MAX  32
+static uint32_t mshId[MSH_MAX];
+static char     mshName[MSH_MAX][7];
+static float    mshSnr[MSH_MAX];
+static uint8_t  mshHop[MSH_MAX], mshFav[MSH_MAX];
+static int      mshNodes = 0, mshScroll = 0;   // nodes received / list scroll
+static uint32_t mshMs = 0;                     // when the last msh: line arrived
+#define MSH_ROW_H 14                            // node-row pitch (font 1)
+#define MSH_ROWS  9                             // visible node rows
+#define MSH_LINES 16                            // dirty-gated line slots
+
+// ---- Meshtastic boot console -----------------------------------------------
+// Starting the radio is:  ct62 mon on  ->  ct62 mesh  ->  (ready)  ct62 mon off
+// The S3 mirrors its own console to us while that runs, so the bring-up is
+// watched on the device exactly as it appears in a terminal.
+#define MLOG_LINES 14                            // visible log rows
+#define MLOG_LEN   56
+static char     mlog[MLOG_LINES][MLOG_LEN];
+static int      mlogHead = 0, mlogCount = 0;     // ring, newest at mlogHead-1
+static uint32_t mlogGen  = 0;                    // bumped per new line
+static bool     mshStarted = false;              // has the user said "yes"?
+// The splash that plays once the MODEM has finished booting (inside the
+// Meshtastic tab - never on the CYD's own power-on).
+#define MSH_GREEN    0x2F4D                      // brand green, RGB565
+#define MSH_LOGO_MS  1800
+static uint32_t mshLogoMs = 0;
+static uint32_t mshLogMs  = 0;                   // when the boot console opened
+
 // GCS battery reported by the Pico ("bat:<volts>" / "bat:charging_started" /
 // "bat:charge_stopped"), for the header icon
 static float gcsBattV = 0;
@@ -355,6 +394,11 @@ static void drawNetMenu();
 static void drawParams();
 static void drawCmds();
 static void drawMap();
+static void drawMesh(bool force);
+static void drawMeshLog(bool force);
+static void drawMeshLogo();
+static void mlogPush(const char *s);
+static void handleMsh(const char *v);
 static void netActivate();
 static void paramsActivate();
 static void cmdsActivate();
@@ -1028,7 +1072,7 @@ static void onEncoder(int d) {
   } else if (scr == SCR_MENU) {
     menuSel += d;
     if (menuSel < 0) menuSel = 0;
-    if (menuSel > 5) menuSel = 5;
+    if (menuSel > 6) menuSel = 6;
     drawMenu();
   } else if (scr == SCR_NET) {
     netMenuSel += d;
@@ -1086,6 +1130,13 @@ static void onEncoder(int d) {
     if (cmdSel < 0) cmdSel = 0;
     if (cmdSel > 4) cmdSel = 4;
     drawCmds();
+  } else if (scr == SCR_MESH) {
+    mshScroll += d;                        // scroll the node DB
+    int maxTop = mshNodes - MSH_ROWS;
+    if (maxTop < 0) maxTop = 0;
+    if (mshScroll > maxTop) mshScroll = maxTop;
+    if (mshScroll < 0) mshScroll = 0;
+    drawMesh(false);
   } else if (scr == SCR_MAP) {
     goScreen(SCR_MENU);   // no rows here; any knob move exits
   }
@@ -1107,6 +1158,25 @@ static void onLinkClick() {
     ledActivate();
   } else if (scr == SCR_NUM) {
     numKeyAt(numCursor);
+  } else if (scr == SCR_MESH) {
+    if (!mshStarted) {                      // the prompt: click = YES, start it
+      mshStarted = true;
+      mlogHead = 0; mlogCount = 0; mlogGen++;
+      mshLogMs = millis();
+      strcpy(mshStage, "off");
+      Serial1.println("ct62 mon on");       // mirror the S3's console to us
+      Serial1.println("ct62 mesh");         // walk the launcher, boot it, read it
+      goScreen(SCR_MESHLOG);
+    } else {                                // already up: just re-read the node DB
+      strcpy(mshStage, "link");
+      Serial1.println("msh");
+      drawMesh(false);
+    }
+  } else if (scr == SCR_MESHLOG) {
+    Serial1.println("ct62 mon off");        // leave the console pane, stop mirroring
+    goScreen(SCR_MENU);
+  } else if (scr == SCR_MESHLOGO) {
+    goScreen(SCR_MESH);                     // tap skips the splash
   } else if (scr == SCR_MAP) {
     goScreen(SCR_MENU);   // tap exits to menu
   } else if (scr == SCR_PARAMS) {
@@ -1175,13 +1245,257 @@ static void onLinkBack() {
   if (scr == SCR_LEDS) { goScreen(SCR_SETTINGS); return; }    // LEDs live under Settings
   if (scr == SCR_NET) { goScreen(SCR_SETTINGS); return; }     // Network lives under Settings
   if (scr == SCR_CMDS || scr == SCR_MAP ||
-      scr == SCR_TLM) { goScreen(SCR_MENU); return; }
+      scr == SCR_TLM  || scr == SCR_MESH) { goScreen(SCR_MENU); return; }
+  if (scr == SCR_MESHLOG) { Serial1.println("ct62 mon off"); goScreen(SCR_MENU); return; }
+  if (scr == SCR_MESHLOGO) { goScreen(SCR_MESH); return; }     // hold skips the splash
   if (scr == SCR_MENU) { goScreen(SCR_HUD); return; }
   if (scr == SCR_WIFI) {
     goScreen(WiFi.status() == WL_CONNECTED ? SCR_HUD : SCR_NET);  // never get stuck
     return;
   }
   if (scr == SCR_HUD) goScreen(SCR_WIFI);               // long-press: pick network
+}
+
+// ==========================================================================
+// Meshtastic tab - everything it shows is fed by the S3 over the link
+// ==========================================================================
+// See the `msh:` protocol note next to the msh* globals; the S3 side that
+// actually reads the radio is c3Proto() in src/gcsio-fw/gcsio_main.cpp.
+#define MSH_LINE_MAX 64
+static char     mshCache[MSH_LINES][MSH_LINE_MAX];
+static uint16_t mshCacheCol[MSH_LINES];           // cached colour per slot
+
+// One dirty-gated line: repaints its strip only when the text OR the colour
+// changed, so a static screen (or a repeated `msh:` burst) pushes zero pixels -
+// the same rule the rest of the UI follows.
+static void mshRow(int slot, int x, int y, int font, const char *txt, uint16_t col) {
+  if (slot < 0 || slot >= MSH_LINES) return;
+  if (strcmp(mshCache[slot], txt) == 0 && mshCacheCol[slot] == col) return;
+  strncpy(mshCache[slot], txt, MSH_LINE_MAX - 1);
+  mshCache[slot][MSH_LINE_MAX - 1] = 0;
+  mshCacheCol[slot] = col;
+  tft.fillRect(0, y, SCREEN_W, (font == 2) ? 18 : 12, TFT_BLACK);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(col, TFT_BLACK);
+  if (*txt) tft.drawString(txt, x, y, font);
+}
+
+// ---- the mirrored console pane --------------------------------------------
+// Colour-code the S3's console so a glance finds the interesting line: faults
+// red, `mesh:` amber, `proto:` cyan, the C3 link dim, milestones green.
+static uint16_t mlogColor(const char *s) {
+  if (!strncmp(s, "!!", 2))                                  return COL_BAD;
+  if (strstr(s, "CRASH")   || strstr(s, "COLLAPSE") ||
+      strstr(s, "no answer") || strstr(s, "EMPTY") ||
+      strstr(s, "failed")  || strstr(s, "error"))            return COL_BAD;
+  if (!strncmp(s, "===", 3))                                 return COL_ACC;
+  if (strstr(s, "SUCCESS") || strstr(s, "ready"))            return COL_GOOD;
+  if (!strncmp(s, "proto<", 6))                              return COL_SOFT;
+  if (!strncmp(s, "proto:", 6))                              return TFT_CYAN;
+  if (!strncmp(s, "mesh:", 5))                               return COL_ACC;
+  if (!strncmp(s, "C3<", 3) || !strncmp(s, "C3>", 3) ||
+      !strncmp(s, "C3 ", 3))                                 return COL_MUTED;
+  return TFT_SILVER;
+}
+
+static void mlogPush(const char *s) {
+  strncpy(mlog[mlogHead], s, MLOG_LEN - 1);
+  mlog[mlogHead][MLOG_LEN - 1] = 0;
+  mlogHead = (mlogHead + 1) % MLOG_LINES;
+  if (mlogCount < MLOG_LINES) mlogCount++;
+  mlogGen++;
+}
+
+// The S3's console while it starts the radio: oldest at the top, newest at the
+// bottom, tiny font - a terminal pane.  Per-line dirty gating (mshRow), so a
+// burst of log lines only repaints the rows that actually changed.
+static void drawMeshLog(bool force) {
+  if (force) { memset(mshCache, 0, sizeof(mshCache)); memset(mshCacheCol, 0, sizeof(mshCacheCol)); }
+
+  mshRow(0, 4, HEADER_H + 2, 2, "Meshtastic boot", COL_ACC);
+
+  const char *st = mshStage;
+  uint16_t    sc = COL_ACC;
+  if      (!strcmp(mshStage, "ready"))    { st = "ready";                      sc = COL_GOOD; }
+  else if (!strcmp(mshStage, "fail"))     { st = "no answer - check the link";  sc = COL_BAD;  }
+  else if (!strcmp(mshStage, "config"))   { st = "reading config ...";          sc = COL_ACC;  }
+  else if (!strcmp(mshStage, "link"))     { st = "opening the proto link ...";  sc = COL_ACC;  }
+  else if (!strcmp(mshStage, "launcher")) { st = "launcher [SELECT APP]";       sc = COL_ACC;  }
+  else if (!strcmp(mshStage, "mesh"))     { st = "booting meshtastic ...";      sc = COL_ACC;  }
+  else                                    { st = "starting ...";                sc = COL_ACC;  }
+  char b[MLOG_LEN];
+  snprintf(b, sizeof(b), "%s", st);
+  mshRow(1, 4, HEADER_H + 20, 1, b, sc);
+
+  const int top   = HEADER_H + 32;
+  const int pitch = 12;
+  const int first = (mlogCount < MLOG_LINES) ? 0 : mlogHead;
+  for (int i = 0; i < MLOG_LINES; i++) {
+    if (i < mlogCount) snprintf(b, sizeof(b), "%s", mlog[(first + i) % MLOG_LINES]);
+    else               b[0] = 0;
+    mshRow(2 + i, 2, top + i * pitch, 1, b, *b ? mlogColor(b) : TFT_SILVER);
+  }
+}
+
+// --------------------------------------------------------------------------
+// Meshtastic splash
+// --------------------------------------------------------------------------
+// Plays once the MODEM has finished booting - i.e. on the way out of the boot
+// console, before the node list.  This is part of the Meshtastic tab, not the
+// CYD's own power-on, which keeps its navy splash.
+static void drawMeshLogo() {
+  tft.fillScreen(TFT_BLACK);
+  drawStatus(true);                              // status bar back on top
+
+  // the mark: a green badge with the "M" (two peaks) knocked out of it
+  const int bx = SCREEN_W / 2 - 44;
+  const int by = 46;
+  const int bs = 88;
+  tft.fillRoundRect(bx, by, bs, bs, 16, MSH_GREEN);
+  tft.fillTriangle(bx + 12, by + 62, bx + 32, by + 26, bx + 52, by + 62, TFT_WHITE);
+  tft.fillTriangle(bx + 38, by + 62, bx + 58, by + 26, bx + 78, by + 62, TFT_WHITE);
+
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("Meshtastic", SCREEN_W / 2, by + bs + 8, 4);
+
+  char b[48];
+  if (mshNode[0]) snprintf(b, sizeof(b), "%s    %d nodes", mshNode, mshCount);
+  else            snprintf(b, sizeof(b), "radio ready");
+  tft.setTextColor(MSH_GREEN, TFT_BLACK);
+  tft.drawString(b, SCREEN_W / 2, by + bs + 44, 2);
+}
+
+static void drawMesh(bool force) {
+  if (force) { memset(mshCache, 0, sizeof(mshCache)); memset(mshCacheCol, 0, sizeof(mshCacheCol)); }
+
+  char b[MSH_LINE_MAX];
+
+  mshRow(0, 4, HEADER_H + 2, 2, "Meshtastic", COL_ACC);
+
+  // Entry state: nothing is read from the radio until the user says yes, so a
+  // deliberate start is always explicit (and never a pointless read of a chip
+  // that is still held in reset).
+  if (!mshStarted) {
+    const char *st = mshStage;
+    uint16_t    sc = COL_ACC;
+    if      (!strcmp(mshStage, "ready")) { st = "already up";        sc = COL_GOOD; }
+    else if (!strcmp(mshStage, "off"))   { st = "radio held in reset"; sc = COL_MUTED; }
+    else                                 { st = "state unknown yet";  sc = COL_MUTED; }
+    mshRow(1, 4, HEADER_H + 34, 2, "Start Meshtastic?", TFT_WHITE);
+    snprintf(b, sizeof(b), "%s", st);
+    mshRow(2, 4, HEADER_H + 58, 1, b, sc);
+    mshRow(3, 4, SCREEN_H - 10, 1, "click:yes     hold:no", COL_MUTED);
+    // make sure the node list underneath is gone
+    for (int i = 4; i < MSH_LINES; i++) mshRow(i, 4, 100 + (i - 4) * MSH_ROW_H, 1, "", TFT_SILVER);
+    return;
+  }
+
+  // boot / link stage, colour-coded so "what is it doing" reads at a glance
+  const char *st = mshStage;
+  uint16_t    sc = COL_ACC;
+  if      (!strcmp(mshStage, "ready"))    { st = "ready";                      sc = COL_GOOD; }
+  else if (!strcmp(mshStage, "fail"))     { st = "no answer - check the link";  sc = COL_BAD;  }
+  else if (!strcmp(mshStage, "off"))      { st = "radio is held in reset";      sc = COL_MUTED; }
+  else if (!strcmp(mshStage, "config"))   { st = "reading config ...";          sc = COL_ACC;  }
+  else if (!strcmp(mshStage, "link"))     { st = "opening the proto link ...";  sc = COL_ACC;  }
+  else if (!strcmp(mshStage, "launcher")) { st = "launcher [SELECT APP]";       sc = COL_ACC;  }
+  else if (!strcmp(mshStage, "mesh"))     { st = "booting meshtastic ...";      sc = COL_ACC;  }
+  snprintf(b, sizeof(b), "%s", st);
+  mshRow(1, 4, HEADER_H + 20, 2, b, sc);
+
+  // the node list header - the app's "NODES" strip, plus who *we* are
+  snprintf(b, sizeof(b), "NODES %d   %s   fw %s", mshCount,
+           mshNode[0] ? mshNode : "-", mshFw[0] ? mshFw : "-");
+  mshRow(2, 4, HEADER_H + 40, 2, b, TFT_SILVER);
+
+  // one row per node, app style: our own is marked ">" and highlighted
+  const int      top = HEADER_H + 60;
+  const uint32_t me  = (uint32_t)strtoul(mshNode, NULL, 16);
+  for (int i = 0; i < MSH_ROWS; i++) {
+    const int idx = mshScroll + i;
+    bool mine = false;
+    if (idx < mshNodes) {
+      mine = (mshId[idx] == me);
+      snprintf(b, sizeof(b), "%c%04X %-6s %6.1f dB  %uh%s",
+               mine ? '>' : ' ', (unsigned)(mshId[idx] & 0xFFFF), mshName[idx],
+               mshSnr[idx], (unsigned)mshHop[idx], mshFav[idx] ? " *" : "");
+    } else {
+      b[0] = 0;
+    }
+    mshRow(3 + i, 4, top + i * MSH_ROW_H, 1, b, (idx < mshNodes && mine) ? COL_ACC : TFT_SILVER);
+  }
+
+  // footer: how to drive it + where we are in the list
+  if (mshNodes > MSH_ROWS)
+    snprintf(b, sizeof(b), "click:boot/refresh  hold:menu   %d-%d/%d",
+             mshScroll + 1, mshScroll + MSH_ROWS, mshNodes);
+  else
+    snprintf(b, sizeof(b), "click:boot/refresh   hold:menu");
+  mshRow(3 + MSH_ROWS, 4, SCREEN_H - 10, 1, b, COL_MUTED);
+}
+
+// parse one "msh:" payload (the text after "msh:")
+static void handleMsh(const char *v) {
+  mshMs = millis();
+
+  if (!strncmp(v, "boot,", 5)) {
+    strncpy(mshStage, v + 5, sizeof(mshStage) - 1);
+    mshStage[sizeof(mshStage) - 1] = 0;
+    if (scr == SCR_MESH)    drawMesh(false);
+    if (scr == SCR_MESHLOG) {
+      drawMeshLog(false);
+      if (!strcmp(mshStage, "ready")) {       // modem booted: stop, splash, then the UI
+        Serial1.println("ct62 mon off");
+        mshStarted = true;
+        mshLogoMs = millis();
+        goScreen(SCR_MESHLOGO);
+      }
+    }
+    return;
+  }
+
+  if (!strncmp(v, "info,", 5)) {
+    char t[72]; strncpy(t, v + 5, sizeof(t) - 1); t[sizeof(t) - 1] = 0;
+    char *c1 = strchr(t, ',');
+    if (!c1) return;
+    *c1 = 0;
+    char *c2 = strchr(c1 + 1, ',');
+    if (!c2) return;
+    *c2 = 0;
+    strncpy(mshNode, t, sizeof(mshNode) - 1);   mshNode[sizeof(mshNode) - 1] = 0;
+    strncpy(mshFw, c1 + 1, sizeof(mshFw) - 1);  mshFw[sizeof(mshFw) - 1] = 0;
+    mshCount = atoi(c2 + 1);
+    mshNodes = 0; mshScroll = 0;            // a fresh info starts a fresh DB
+    if (scr == SCR_MESH) drawMesh(false);
+    return;
+  }
+
+  if (!strncmp(v, "node,", 5)) {
+    if (mshNodes >= MSH_MAX) return;
+    char t[72]; strncpy(t, v + 5, sizeof(t) - 1); t[sizeof(t) - 1] = 0;
+    char *f[5] = {0}; int nf = 0; char *q = t;
+    while (nf < 5 && q) {
+      f[nf++] = q;
+      char *c = strchr(q, ',');
+      if (c) { *c = 0; q = c + 1; } else q = NULL;
+    }
+    if (nf < 5) return;
+    mshId[mshNodes]  = (uint32_t)strtoul(f[0], NULL, 16);
+    strncpy(mshName[mshNodes], f[1], 6); mshName[mshNodes][6] = 0;
+    mshSnr[mshNodes] = atof(f[2]);
+    mshHop[mshNodes] = (uint8_t)atoi(f[3]);
+    mshFav[mshNodes] = (uint8_t)atoi(f[4]);
+    mshNodes++;
+    if (scr == SCR_MESH) drawMesh(false);
+    return;
+  }
+
+  if (!strncmp(v, "end,", 4)) {
+    mshCount = atoi(v + 4);
+    if (scr == SCR_MESH) drawMesh(false);
+    return;
+  }
 }
 
 static void handleLinkMsg(const char *m) {
@@ -1228,6 +1542,30 @@ static void handleLinkMsg(const char *m) {
     gcsFix = (sa > 0) && (fabs(la) > 0.00001 || fabs(lo) > 0.00001);
     return;
   }
+  // the S3 reports its own crash on the boot after it: "alert:<sev>,<text>"
+  if (m[0] == 'a' && m[1] == 'l' && m[2] == 'e' && m[3] == 'r' && m[4] == 't' && m[5] == ':') {
+    const char *v = m + 6;
+    uint8_t     sev = TLM_SEV_ERROR;
+    const char *txt = v;
+    char *c = strchr(v, ',');
+    if (c) {                                     // "<sev>,<text>" (sev optional)
+      char t[8]; int n = (int)(c - v);
+      if (n > 7) n = 7;
+      memcpy(t, v, (size_t)n); t[n] = 0;
+      sev = (uint8_t)atoi(t);
+      txt = c + 1;
+    }
+    if (*txt) {                                  // pop it up in the HUD alert banner
+      tlmLock();
+      tlmPushAlert(&tlm, sev, (const uint8_t *)txt, (int)strlen(txt), millis());
+      tlmUnlock();
+    }
+    return;
+  }
+  // the S3's own console, mirrored while the radio boots ("ct62 mon on")
+  if (m[0] == 'l' && m[1] == 'o' && m[2] == 'g' && m[3] == ':') { mlogPush(m + 4); return; }
+  // Meshtastic tab, fed by the S3 (see src/gcsio-fw/gcsio_main.cpp)
+  if (m[0] == 'm' && m[1] == 's' && m[2] == 'h' && m[3] == ':') { handleMsh(m + 4); return; }
   if (m[0] == 'r' && m[1] == 't' && m[2] == ':') {
     int n = atoi(m + 3); onEncoder(n - linkPos); linkPos = n; return;
   }
@@ -1291,6 +1629,9 @@ static void goScreen(Screen s) {
   else if (s == SCR_KNOWN) { knownSel = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawKnown(); }
   else if (s == SCR_SETTINGS) { setSel = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawSettings(); }
   else if (s == SCR_INFO)     { tft.fillScreen(TFT_BLACK); drawStatus(true); drawInfo(); }
+  else if (s == SCR_MESH)     { mshScroll = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawMesh(true); }
+  else if (s == SCR_MESHLOG)  { tft.fillScreen(TFT_BLACK); drawStatus(true); drawMeshLog(true); }
+  else if (s == SCR_MESHLOGO) { drawMeshLogo(); }
   else if (s == SCR_MSC) {
     mscBegin();                           // mount the SD card (HSPI)
     tft.fillScreen(TFT_BLACK); drawStatus(true); drawMsc();
@@ -1338,6 +1679,7 @@ static void menuActivate() {
     case 3: goScreen(SCR_CMDS); break;                         // commands page
     case 4: goScreen(SCR_MAP); break;                          // world map / GPS
     case 5: goScreen(SCR_SETTINGS); break;                     // settings submenu
+    case 6: mshStarted = false; goScreen(SCR_MESH); break;     // Meshtastic tab (prompts)
   }
 }
 
@@ -1881,12 +2223,12 @@ static void drawMenu() {
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(COL_ACC, TFT_BLACK);
   tft.drawString("Menu", 4, HEADER_H + 2, 2);
-  // 6 rows at a 22 px pitch (Network + Info live under Settings now)
-  const char *items[6] = { "Resume HUD", "Telemetry  >", "Parameters  >",
-                           "Commands  >", "Map  >", "Settings  >" };
+  // 7 rows at a 22 px pitch (Network + Info live under Settings now)
+  const char *items[7] = { "Resume HUD", "Telemetry  >", "Parameters  >",
+                           "Commands  >", "Map  >", "Settings  >", "Meshtastic  >" };
   int top = HEADER_H + 26;
   int y = top;
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 7; i++) {
     bool cur = (i == menuSel);
     tft.fillRect(2, y, SCREEN_W - 4, 20, cur ? COL_LINE : TFT_BLACK);
     tft.setTextDatum(TL_DATUM);
@@ -3222,6 +3564,26 @@ static void drawAlerts(char line[3][TLM_ALERT_LEN], const uint8_t *sev, int n, b
   tft.setTextDatum(TL_DATUM);
 }
 
+// --------------------------------------------------------------------------
+// Global alert overlay
+// --------------------------------------------------------------------------
+// The banner must be able to appear over ANY screen, not just the HUD (which
+// paints it inside its own frame).  Event-driven screens repaint on their own
+// schedule, so while the banner is up this also runs a slow repair tick -
+// repainting identical pixels is invisible, but it guarantees the banner wins a
+// paint race with whatever is underneath it.
+static void alertOverlay() {
+  static uint32_t lastRepair = 0;
+  Telemetry s;
+  tlmSnapshot(s);
+  char    alTxt[3][TLM_ALERT_LEN];
+  uint8_t alSev[3];
+  const int n = alertCollect(s, millis(), alTxt, alSev);
+  bool repair = false;
+  if (n > 0 && (uint32_t)(millis() - lastRepair) > 250) { lastRepair = millis(); repair = true; }
+  drawAlerts(alTxt, alSev, n, repair);
+}
+
 static void drawHud(bool force) {
   // top status (self-gated: repaints only when one of its inputs changed)
   drawStatus();
@@ -3517,7 +3879,7 @@ static void handleTap(int16_t x, int16_t y) {
   if (scr == SCR_MENU) {
     int top = HEADER_H + 26;
     int i = (y - top) / 22;
-    if (i >= 0 && i < 6) { menuSel = i; menuActivate(); }
+    if (i >= 0 && i < 7) { menuSel = i; menuActivate(); }
     return;
   }
   if (scr == SCR_SETTINGS) {
@@ -3822,6 +4184,34 @@ void loop() {
       }
     }       // millis gate
   }         // screens check
+  // The Meshtastic boot console: repaint (throttled) while the S3 mirrors its
+  // log to us - per-line gating in drawMeshLog keeps a burst cheap.
+  if (scr == SCR_MESHLOG) {
+    static uint32_t sGen = 0, lastMs = 0;
+    if ((mlogGen != sGen) && (uint32_t)(millis() - lastMs) > 150) {
+      sGen = mlogGen; lastMs = millis();
+      drawMeshLog(false);
+    }
+    // Never sit here forever.  The S3 switches the mirror off itself when the
+    // sequence ends, but if the radio never answers (or `ready` is missed) this
+    // still hands over instead of logging power status until the end of time.
+    if (!strcmp(mshStage, "fail") || (uint32_t)(millis() - mshLogMs) > 45000u) {
+      Serial1.println("ct62 mon off");
+      mshStarted = true;
+      mshLogoMs  = millis();
+      goScreen(SCR_MESHLOGO);
+    }
+  }
+
+  // The Meshtastic splash holds for a beat, then drops into the node list (tap
+  // or hold skips it - see onLinkClick / onLinkBack).
+  if (scr == SCR_MESHLOGO && (uint32_t)(millis() - mshLogoMs) > MSH_LOGO_MS)
+    goScreen(SCR_MESH);
+
+  // The alert banner is an overlay: it has to be visible on EVERY screen, not
+  // just the HUD (which paints it inside drawHud).  Splash and MSC are skipped -
+  // one is transient, the other owns the port.
+  if (scr != SCR_HUD && scr != SCR_SPLASH && scr != SCR_MSC) alertOverlay();
 }           // loop
 
 

@@ -408,3 +408,41 @@ populate after first boot/init.
 NEXT: heartbeat keepalive check - ToRadio.heartbeat{nonce:0} should elicit a
 FromRadio.queue_status reply. (nonce:1 forces a NodeInfo broadcast.)
 ================================================================================
+
+================================================================================
+[JEDIDIAH - GCS main firmware]                             2026-12-04 (late)
+================================================================================
+
+PROTO CONFIRMED ON REAL HARDWARE - and the CYD now consumes it.
+
+1. `ct62 proto` ran on Emre's board and PASSED:
+     proto: 32 frame(s)  ... node=5 chan=7 cfg=4 mod=9 log=0 other=5
+     proto: COMPLETE (config_complete_id seen) - proto path OK
+   Sequence: my_info, deviceuiConfig, node_info x5, metadata, channel x7,
+   config x4, moduleConfig x9, fileInfo x3, config_complete.  So your
+   proto-on-Serial1 + 94 C3 framing works end to end.  Clean round trip - thanks.
+
+2. My S3 tester had one bug of its own (not yours): it parsed my_info's body
+   without skipping the field's length varint, so it printed my_info=no.  Fixed -
+   it now reports my_node / nodedb.  My side only; your firmware untouched.
+
+3. NEW: the CYD has a Meshtastic tab, fed by YOUR proto path:
+     - S3 decodes my_info / metadata / node_info and forwards short ASCII lines
+       to the CYD:  msh:boot,<stage> | msh:info,<node>,<fw>,<cnt> |
+       msh:node,<num>,<short>,<snr>,<hop>,<fav> | msh:end,<cnt>
+     - CYD (src/main.cpp) renders boot stage + basic info + the node DB.
+     - S3 emits boot stages during `ct62 mesh`, runs the handshake once at the
+       end of it, and re-runs it when the CYD asks (CYD sends a bare "msh").
+   None of this changes your code - the S3 is just a client of the API you put
+   on Serial1.  If you change framing or field numbers, say so and I'll follow.
+
+4. STILL OPEN from before: your demux/nodedb SOURCE is not on disk (clone
+   MavCydLink.h is still the old 5728 B one; linkDrainNext / linkChar / the
+   SerialConsole changes are absent).  The .bin has the nodedb strings so the
+   build happened - but a rebuild from the clone as-is would lose nodedb.
+   Still your call, still hands-off from me.
+
+Builds: esp32-s3-gcsio SUCCESS (437 kB).  esp32-cyd SUCCESS (1.24 MB = 94.9% of
+its app partition - the CYD slot is nearly full, worth knowing before adding
+much more).
+================================================================================

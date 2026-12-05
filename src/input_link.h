@@ -31,6 +31,22 @@
 //   led1:on | led1:off   LED 1 (red)   - pico_fw.py handle_cmd()
 //   led2:on | led2:off   LED 2 (green)
 //   (ledN:pulse[:n] is also understood by the Pico)
+//
+// GCSio (ESP32-S3) additions - it replaces the Pico and also fronts the CT62's
+// Meshtastic radio, so it adds two families of line:
+//   alert:<sev>,<text>   the IO board (or its radio) has a fault -> the CYD pops
+//                        it up in the HUD alert banner. <sev> is a MAV_SEVERITY
+//                        (0 = emergency ... 4 = warning); lower = redder/longer.
+//                        Up to THREE lines are sent per event (the banner stacks
+//                        the newest on top) and it shows on ANY screen, not just
+//                        the HUD. Sent on the boot AFTER a crash (the exception
+//                        text survives in RTC, the chip does not) and on demand.
+//   msh:boot,<stage>     the Meshtastic tab: off|launcher|mesh|link|config|
+//   msh:info,<node>,<fw>,<cnt>          ready|fail, our node/firmware/nodedb
+//   msh:node,<num>,<short>,<snr>,<hop>,<fav>   one per node
+//   msh:end,<cnt>                       end of the node list
+// CYD -> GCSio:
+//   msh                  re-read the radio (the Meshtastic tab's "refresh")
 // ==========================================================================
 #pragma once
 

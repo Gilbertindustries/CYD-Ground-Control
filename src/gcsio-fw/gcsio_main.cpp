@@ -48,6 +48,8 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include "esp_system.h"          // esp_reset_reason()
+#include "esp_attr.h"            // RTC_NOINIT_ATTR (the crash counter)
+#include "esp_rom_sys.h"         // esp_rom_install_channel_putc (crash-log tee)
 #include "esp32-hal-bt.h"        // btStop() (header is guarded by SOC_BT_SUPPORTED)
 #include "driver/gpio.h"
 #include "input_link.h"
@@ -197,6 +199,12 @@
 
 static bool verbose = true;
 
+// `ct62 mon on` mirrors THIS console to the CYD's Meshtastic log screen, so the
+// boot sequence can be watched on the device instead of a PC terminal.  Never
+// echo our own link traffic (the "TX  ..." line sendLine prints) or the mirror
+// would feed back on itself.
+static bool cydMon = false;
+
 static void logLine(const char *s) {
   // Belt and braces.  Serial (HWCDC) is already set to a 0 ms TX timeout, but a
   // full USB ring buffer, or a host that opened the port and stopped draining
@@ -208,6 +216,10 @@ static void logLine(const char *s) {
     if (Serial.availableForWrite() >= need) Serial.println(s);
   }
   Serial0.println(s);                          // DEBUG2 header
+  if (cydMon && strncmp(s, "TX  ", 4) != 0) {  // -> the CYD's Meshtastic log screen
+    Serial1.print("log:");
+    Serial1.println(s);
+  }
 }
 #define LOGF(...) do { char _lb[192]; snprintf(_lb, sizeof(_lb), __VA_ARGS__); logLine(_lb); } while (0)
 
@@ -856,6 +868,77 @@ static float meshRailGuard(bool &tripped) {
 //                    7 config_complete_id  8 rebooted  9 moduleConfig
 //                   10 channel  11 queueStatus  13 metadata  17 deviceuiConfig
 // --------------------------------------------------------------------------
+// --------------------------------------------------------------------------
+// Meshtastic HUD feed - the `msh:` lines the CYD's Meshtastic tab renders.
+// --------------------------------------------------------------------------
+// Kept short and ASCII (the CYD link reader is 256 B and splits on '|'):
+//   msh:boot,<stage>              off|launcher|mesh|link|config|ready|fail
+//   msh:info,<node>,<fw>,<n>      our node num (hex), firmware, nodedb count
+//   msh:node,<num>,<short>,<snr>,<hop>,<fav>     one line per node
+//   msh:end,<n>                   end of the node list
+struct MshNode { uint32_t num; char name[7]; float snr; uint8_t hop, fav; };
+static MshNode mshNodes[32];
+static int     mshNodeCount = 0;
+static char    mshFw[24]    = "";
+
+static void mshBoot(const char *stage) {
+  char b[40];
+  snprintf(b, sizeof(b), "msh:boot,%s", stage);
+  sendLine(b);
+}
+
+// the whole DB the CYD wants: info line, one node per line, then end
+static void mshFlushDb(uint32_t myNum, unsigned dbCount) {
+  char b[80];
+  snprintf(b, sizeof(b), "msh:info,%08x,%s,%u", (unsigned)myNum, mshFw, dbCount);
+  sendLine(b);
+  for (int i = 0; i < mshNodeCount; i++) {
+    snprintf(b, sizeof(b), "msh:node,%08x,%.6s,%.1f,%u,%u",
+             (unsigned)mshNodes[i].num, mshNodes[i].name,
+             mshNodes[i].snr, (unsigned)mshNodes[i].hop, (unsigned)mshNodes[i].fav);
+    sendLine(b);
+  }
+  snprintf(b, sizeof(b), "msh:end,%d", mshNodeCount);
+  sendLine(b);
+}
+
+// --- minimal protobuf field walkers (varint + length-delimited) -------------
+static uint32_t pbVarint(const uint8_t *buf, int len, int &i) {
+  uint32_t v = 0, shift = 0;
+  while (i < len) {
+    uint8_t c = buf[i++];
+    v |= (uint32_t)(c & 0x7f) << shift;
+    shift += 7;
+    if (!(c & 0x80)) break;
+  }
+  return v;
+}
+static bool pbSkip(const uint8_t *buf, int len, int &i, uint8_t wire) {
+  switch (wire) {
+    case 0: pbVarint(buf, len, i); return true;
+    case 1: i += 8; return i <= len;
+    case 2: { uint32_t L = pbVarint(buf, len, i); i += (int)L; return i <= len; }
+    case 5: i += 4; return i <= len;
+    default: return false;
+  }
+}
+static void pbString(const uint8_t *buf, int len, int &i, char *out, size_t cap) {
+  uint32_t L = pbVarint(buf, len, i);
+  size_t n = 0;
+  if (i + (int)L <= len) {
+    n = (L < cap - 1) ? L : cap - 1;
+    memcpy(out, buf + i, n);
+  }
+  out[n] = 0;
+  i += (int)L;
+}
+// a length-delimited field's payload starts just past its length varint; the
+// caller has already consumed the tag at buf[0]
+static int pbMsgStart(const uint8_t *buf, int len, int i) {
+  while (i < len && (buf[i] & 0x80)) i++;
+  return i + 1;
+}
+
 static const char *c3ProtoName(uint8_t f) {
   switch (f) {
     case 1:  return "id";
@@ -917,10 +1000,14 @@ static int c3ReadFrame(uint8_t *buf, size_t cap, uint32_t ms) {
 static void c3Proto(uint32_t windowMs, bool listen) {
   while (Serial2.available()) Serial2.read();      // drop stale text bytes first
 
+  mshNodeCount = 0;                                // start a fresh DB for the CYD
+  mshFw[0] = 0;
+
   if (listen) {
     logLine("proto: LISTEN only - not sending the handshake");
   } else {
     logLine("proto: -> ToRadio.want_config_id=1   (frame 94 C3 00 02 18 01)");
+    mshBoot("config");                             // CYD: reading config ...
     const uint8_t hello[6] = {0x94, 0xC3, 0x00, 0x02, 0x18, 0x01};
     Serial2.write(hello, sizeof(hello));
     Serial2.flush();
@@ -946,24 +1033,70 @@ static void c3Proto(uint32_t windowMs, bool listen) {
     LOGF("proto< %-16s len=%d", c3ProtoName(field), len);
 
     switch (field) {
-      case 3: {                                    // my_info (MyNodeInfo) - varints only
-        int i = 1;
+      case 3: {                                    // my_info (MyNodeInfo)
+        int i = pbMsgStart(buf, len, 1);           // skip the outer length varint
         while (i < len) {
-          uint32_t tag = 0, val = 0, shift = 0;
-          while (i < len) { uint8_t c = buf[i++]; tag |= (uint32_t)(c & 0x7f) << shift; shift += 7; if (!(c & 0x80)) break; }
-          if ((tag & 7) != 0) break;               // a non-varint field - stop decoding
-          shift = 0;
-          while (i < len) { uint8_t c = buf[i++]; val |= (uint32_t)(c & 0x7f) << shift; shift += 7; if (!(c & 0x80)) break; }
-          if ((tag >> 3) == 1)  { myNum = val; gotMy = true; }   // my_node_num
-          if ((tag >> 3) == 15) { ndbCount = val; }              // nodedb_count
+          uint32_t tag = pbVarint(buf, len, i);
+          uint8_t  wire = tag & 7;
+          uint32_t fn   = tag >> 3;
+          if (wire == 0) {
+            uint32_t v = pbVarint(buf, len, i);
+            if (fn == 1)  { myNum = v; gotMy = true; }    // my_node_num
+            if (fn == 15) { ndbCount = v; }               // nodedb_count
+          } else if (!pbSkip(buf, len, i, wire)) break;
         }
       } break;
-      case 4:  nNode++;  break;
+      case 4: {                                    // node_info (NodeInfo) -> the CYD's list
+        nNode++;
+        if (mshNodeCount < 32) {
+          MshNode &n = mshNodes[mshNodeCount];
+          n.num = 0; n.name[0] = 0; n.snr = 0; n.hop = 0; n.fav = 0;
+          int i = pbMsgStart(buf, len, 1);
+          while (i < len) {
+            uint32_t tag = pbVarint(buf, len, i);
+            uint8_t  wire = tag & 7;
+            uint32_t fn   = tag >> 3;
+            if (wire == 0) {
+              uint32_t v = pbVarint(buf, len, i);
+              if (fn == 1)  n.num = v;                      // num
+              if (fn == 9)  n.hop = (uint8_t)v;             // hops_away
+              if (fn == 10) n.fav = (uint8_t)(v ? 1 : 0);   // is_favorite
+            } else if (wire == 5 && fn == 4) {              // snr (float, fixed32 LE)
+              if (i + 4 <= len) memcpy(&n.snr, buf + i, 4);
+              i += 4;
+            } else if (wire == 2 && fn == 2) {              // user sub-message
+              uint32_t L = pbVarint(buf, len, i);
+              int ue = i + (int)L;
+              if (ue > len) break;
+              int j = i;
+              while (j < ue) {
+                uint32_t ut = pbVarint(buf, ue, j);
+                uint8_t  uw = ut & 7;
+                uint32_t uf = ut >> 3;
+                if (uw == 2 && uf == 3) pbString(buf, ue, j, n.name, sizeof(n.name));  // short_name
+                else if (!pbSkip(buf, ue, j, uw)) break;
+              }
+              i = ue;
+            } else if (!pbSkip(buf, len, i, wire)) break;
+          }
+          mshNodeCount++;
+        }
+      } break;
       case 5:  nCfg++;   break;
       case 6:  nLog++;   break;
       case 7:  done = true; break;
       case 9:  nMod++;   break;
       case 10: nChan++;  break;
+      case 13: {                                   // metadata (DeviceMetadata)
+        int i = pbMsgStart(buf, len, 1);
+        while (i < len) {
+          uint32_t tag = pbVarint(buf, len, i);
+          uint8_t  wire = tag & 7;
+          uint32_t fn   = tag >> 3;
+          if (wire == 2 && fn == 1) pbString(buf, len, i, mshFw, sizeof(mshFw));  // firmware_version
+          else if (!pbSkip(buf, len, i, wire)) break;
+        }
+      } break;
       default: nOther++; break;
     }
   }
@@ -972,6 +1105,7 @@ static void c3Proto(uint32_t windowMs, bool listen) {
     logLine("proto: NO frames came back - the proto path is not answering.");
     logLine("       check Meshtastic is running (`ct62 mesh`), the link is up");
     logLine("       (`ct62 ping`), and the image has the proto-on-Serial1 build.");
+    if (!listen) mshBoot("fail");
     return;
   }
   LOGF("proto: %d frame(s)  my_info=%s my_node=0x%08X nodedb=%u  node=%d chan=%d cfg=%d mod=%d log=%d other=%d",
@@ -979,6 +1113,36 @@ static void c3Proto(uint32_t windowMs, bool listen) {
        nNode, nChan, nCfg, nMod, nLog, nOther);
   logLine(done ? "proto: COMPLETE (config_complete_id seen) - proto path OK"
                : "proto: window closed before config_complete_id - partial stream");
+  // hand the CYD its Meshtastic tab: info line, the node list, then `end`.
+  // nodedb_count is a hint - fall back to the node_info frames we actually saw.
+  mshFlushDb(myNum, ndbCount ? (unsigned)ndbCount : (unsigned)nNode);
+  if (!listen) mshBoot(done ? "ready" : "link");
+}
+
+// --------------------------------------------------------------------------
+// The CYD's Meshtastic tab asks for the radio with a bare `msh` line.
+// --------------------------------------------------------------------------
+// Two things this has to get right:
+//   * "let the CT62 boot" - the S3 holds the C3 in reset at power-up (the radio's
+//     bring-up browns out the rail), so a request has to release it first.
+//   * spam safety - a refresh is a whole proto handshake, and the CYD's refresh
+//     is a button someone can hammer.  Repeats inside MIN are swallowed, so
+//     neither the C3 link nor this console can be flooded into a crash.
+static uint32_t c3MeshAt = 0;
+#define C3_MESH_MIN_MS 3000
+
+static void c3MeshRequest() {
+  if (c3MeshAt && (uint32_t)(millis() - c3MeshAt) < C3_MESH_MIN_MS) return;   // too soon
+  if (gpio_get_level((gpio_num_t)PIN_C3_EN) == 0) {          // held in reset: let it run
+    digitalWrite(PIN_C3_BOOT, HIGH);                         // normal boot strap
+    digitalWrite(PIN_C3_EN, HIGH);
+    c3HeldHintShown = false;
+    mshBoot("launcher");
+    logLine("mesh: C3 was held in reset - releasing it to boot ...");
+    delay(900);                                              // ROM -> bootloader -> app
+  }
+  c3MeshAt = millis();                                       // arm BEFORE the run
+  c3Proto(4000, false);
 }
 
 static void cmdC3(const char *arg) {
@@ -1038,10 +1202,10 @@ static void cmdC3(const char *arg) {
     else      LOGF("C3: node DB dumped, %d line(s)", got);
   }
   else if (!strncmp(arg, "mon", 3)) {
-    if      (!strcmp(arg + 3, " on"))  c3Mon = true;
-    else if (!strcmp(arg + 3, " off")) c3Mon = false;
-    else                               c3Mon = !c3Mon;
-    LOGF("C3 mirroring %s", c3Mon ? "ON" : "OFF");
+    if      (!strcmp(arg + 3, " on"))  { c3Mon = true;  cydMon = true;  }
+    else if (!strcmp(arg + 3, " off")) { c3Mon = false; cydMon = false; }
+    else                               { c3Mon = !c3Mon; cydMon = c3Mon; }
+    LOGF("C3 + console mirroring %s", c3Mon ? "ON" : "OFF");
   }
   else if (!strcmp(arg, "reset")) {
     digitalWrite(PIN_C3_BOOT, HIGH);                 // normal boot
@@ -1061,6 +1225,7 @@ static void cmdC3(const char *arg) {
   }
   else if (!strcmp(arg, "hold") || !strcmp(arg, "off")) {
     digitalWrite(PIN_C3_EN, LOW);
+    mshBoot("off");
     logLine("C3 held in reset - `ct62 on` (or `release`) to run it again");
   }
   else if (!strcmp(arg, "release") || !strcmp(arg, "on")) {
@@ -1100,8 +1265,12 @@ static void cmdC3(const char *arg) {
     c3Send(b);
     if (c3WaitLine(1000)) LOGF("C3< %s", c3LastLine);
     else                  logLine("C3: no answer yet (still booting?)");
-    if (!strncmp(m, "mesh", 4))
+    if (!strncmp(m, "mesh", 4)) {
+      mshBoot("mesh");
       logLine("note: a STOCK meshtastic cannot hand back - see the launcher readme");
+    } else if (!strncmp(m, "rock", 4)) {
+      mshBoot("off");
+    }
   }
   // ---- reach the launcher when MESHTASTIC is running ----------------------
   // Meshtastic does not answer on the app link, so the request has to go over
@@ -1111,6 +1280,7 @@ static void cmdC3(const char *arg) {
   // that hold in setup() and sets the boot partition back to factory; a stock
   // image simply ignores it.
   else if (!strcmp(arg, "launcher")) {
+    mshBoot("launcher");
     logLine("C3 -> launcher request (reset, then hold BOOT low ~3.5 s)");
     digitalWrite(PIN_C3_BOOT, HIGH);
     digitalWrite(PIN_C3_EN, LOW);   delay(120);
@@ -1130,6 +1300,7 @@ static void cmdC3(const char *arg) {
   //     hand-back from rocketview)  ->  wait for [SELECT APP] (`ct62:menu`)
   //     ->  `boot meshtastic`  ->  the C3 reboots into Meshtastic.
   else if (!strcmp(arg, "mesh")) {
+    mshBoot("launcher");                              // walking the C3 to [SELECT APP]
     // Pre-flight: report the pack so a weak or already-sagging supply is visible
     // BEFORE we hand the radio its turn.  This is the level the guard holds to.
     float vb0 = 0;
@@ -1158,6 +1329,7 @@ static void cmdC3(const char *arg) {
     }
 
     logLine("mesh: launcher is up - booting Meshtastic (ota_0) ...");
+    mshBoot("mesh");
     c3GotLine = false;
     c3Send("boot meshtastic");
     if (c3WaitFor("meshtastic", 2500)) LOGF("mesh: C3< %s", c3LastLine);
@@ -1175,7 +1347,20 @@ static void cmdC3(const char *arg) {
       LOGF("mesh: rail held through the radio bring-up (Vb min %.2f V)", vmin);
     else
       logLine("mesh: no battery reading - could not judge the rail");
-    if (!tripped) logLine("mesh: the C3 is booting Meshtastic - give BLE ~10 s to appear.");
+    if (!tripped) {
+      logLine("mesh: the C3 is booting Meshtastic - give BLE ~10 s to appear.");
+      // It is up: read the config + node DB once so the CYD's Meshtastic tab is
+      // populated without anyone typing `ct62 proto`.
+      mshBoot("link");
+      logLine("mesh: reading config + node DB for the Meshtastic tab ...");
+      c3Proto(5000, false);
+    } else {
+      mshBoot("fail");
+    }
+    // The boot sequence is over, so stop mirroring here - otherwise the CYD's
+    // console pane just sits there filling up with the 2 s power-status line.
+    c3Mon = false; cydMon = false;
+    logLine("mesh: mirroring off - the CYD is showing the node list now");
   }
   else logLine("usage: ct62 status|ping [n]|id|nodedb|proto [listen] [secs]|raw <t>|mon <on|off>|"
                "on|off|reset|boot|hold|release|menu|mode <slot>|mesh|launcher");
@@ -1212,6 +1397,121 @@ static const char *resetReasonStr(esp_reset_reason_t r) {
     case ESP_RST_SDIO:      return "SDIO";
     default:                return "unknown";
   }
+}
+
+// --------------------------------------------------------------------------
+// Crash reporting to the CYD
+// --------------------------------------------------------------------------
+// A panic takes this chip down before it can say anything, but the RESET REASON
+// survives it - so the NEXT boot tells the CYD what happened and it pops up in
+// the HUD alert banner (see "alert:" in src/input_link.h):
+//     -> alert:<sev>,<text>
+// The full exception dump (core / EXCCAUSE / register file / backtrace) still
+// goes to THIS console (USB + DEBUG2); the CYD gets the short summary only.
+// The counter lives in RTC_NOINIT, so it survives a software reset but not a
+// power cycle: "x3" therefore means three crashes in a row with nobody having
+// power-cycled the board - a boot loop, not a one-off.
+#define CRASH_MAGIC 0x4D435941u                 // 'AYCM'
+RTC_NOINIT_ATTR static uint32_t crashMagic;
+RTC_NOINIT_ATTR static uint32_t crashCount;
+
+// --- the panic's own words -------------------------------------------------
+// A crashed chip cannot transmit, so the only way the CYD can show the REAL
+// exception is to record it and forward it on the NEXT boot.  The panic handler
+// prints "Guru Meditation Error: ..." through esp_rom_printf, so a SECOND ROM
+// console channel tees that text into a ring in RTC_NOINIT memory:
+//     Guru Meditation Error: Core 0 panic'ed (Unhandled debug exception)
+//     Debug exception reason: Stack canary watchpoint triggered (IDLE0)
+// The tee restarts the write pointer when it sees "Gu", so what survives is the
+// START of the banner - the part that names the core and the exception.
+#define CRASHLOG_LEN   320
+#define CRASHLOG_MAGIC 0x48435241u              // 'ARCH'
+RTC_NOINIT_ATTR static char     crashLog[CRASHLOG_LEN];
+RTC_NOINIT_ATTR static uint32_t crashLogPos;
+RTC_NOINIT_ATTR static uint32_t crashLogMagic;
+// Armed only AFTER reportLastCrash() has read (and cleared) the ring, so this
+// boot's own console chatter cannot overwrite the panic text we came to read.
+static bool crashLogArmed = false;
+
+static void IRAM_ATTR crashLogPutc(char c) {
+  // This runs INSIDE the panic handler: IRAM-safe, no locks, no flash.
+  if (!crashLogArmed) return;
+  static uint8_t m = 0;
+  if (c == 'G')                m = 1;
+  else if (m == 1 && c == 'u') { m = 2; crashLogPos = 0; }   // start of the banner
+  else                         m = 0;
+  if (crashLogPos < CRASHLOG_LEN - 1) {
+    crashLog[crashLogPos++] = c;
+    crashLog[crashLogPos]   = 0;
+  }
+}
+
+// the CYD's banner text is capped at 50 chars, so keep every alert short
+static void cydAlert(const char *txt, unsigned sev) {
+  char b[80];
+  snprintf(b, sizeof(b), "alert:%u,%s", sev, txt);
+  sendLine(b);
+}
+
+static void reportLastCrash() {
+  const esp_reset_reason_t rr = esp_reset_reason();
+  const bool crashed = (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT ||
+                        rr == ESP_RST_WDT   || rr == ESP_RST_BROWNOUT);
+
+  // First crash = x1.  RTC_NOINIT is garbage after a power cycle, so a crash
+  // that follows one still has to report 1 (not 0) - only a crash that follows a
+  // crash can count up.
+  if (crashed) crashCount = (crashMagic == CRASH_MAGIC) ? crashCount + 1 : 1;
+  else         crashCount = 0;
+  crashMagic = CRASH_MAGIC;
+  if (!crashed) {                                // tidy boot: drop any stale log
+    crashLog[0] = 0; crashLogPos = 0;
+    crashLogMagic = CRASHLOG_MAGIC; crashLogArmed = true;
+    return;
+  }
+
+  const char *word = (rr == ESP_RST_PANIC)    ? "PANIC"    :
+                     (rr == ESP_RST_INT_WDT)  ? "INT_WDT"  :
+                     (rr == ESP_RST_TASK_WDT) ? "TASK_WDT" :
+                     (rr == ESP_RST_WDT)      ? "WDT"      :
+                     (rr == ESP_RST_BROWNOUT) ? "BROWNOUT" : "CRASH";
+
+  // pull the core and the exception out of the banner the tee captured
+  char core[6] = "?";
+  char why[52] = "";
+  if (crashLogMagic == CRASHLOG_MAGIC && crashLog[0]) {
+    const char *p = strstr(crashLog, "Core");
+    if (p) {
+      p += 4;
+      while (*p == ' ') p++;
+      if (*p >= '0' && *p <= '9') { core[0] = *p; core[1] = 0; }
+    }
+    p = strstr(crashLog, "reason: ");
+    if (p) {
+      p += 8;
+      int n = 0;
+      while (*p && *p != '\r' && *p != '\n' && n < (int)sizeof(why) - 1) why[n++] = *p++;
+      while (n > 0 && why[n - 1] == ' ') n--;
+      why[n] = 0;
+    }
+  }
+
+  LOGF("!! IO board %s, core %s, crash x%u", word, core, (unsigned)crashCount);
+  if (why[0]) LOGF("!!    %s", why);
+  LOGF("!!    (the register dump + backtrace is above on this console)");
+
+  // The CYD's banner shows up to three lines, newest FIRST - so send the least
+  // important one first and let the headline land on top.
+  char l[56];
+  snprintf(l, sizeof(l), "reset x%u - see its console", (unsigned)crashCount);
+  cydAlert(l, 2);
+  cydAlert(why[0] ? why : "no exception text captured", 2);
+  snprintf(l, sizeof(l), "IO board %s, core %s", word, core);
+  cydAlert(l, 2);                                // 2 = CRITICAL -> red, 12 s
+
+  // hand the ring over to this run
+  crashLog[0] = 0; crashLogPos = 0;
+  crashLogMagic = CRASHLOG_MAGIC; crashLogArmed = true;
 }
 
 // ---------------- power: clock + radios (see the note near the top) ----------
@@ -1280,6 +1580,7 @@ static void cmdHelp() {
   logLine("  ct62 nodedb         dump the mesh node DB (patched Meshtastic only)");
   logLine("  ct62 proto [sec]    test the Meshtastic PROTO api on the app link");
   logLine("  ct62 proto listen   report proto frames only, no handshake");
+  logLine("  alert <text>        fire a test alert pop-up on the CYD");
   logLine("  ct62 raw <text>     send arbitrary text, show the reply");
   logLine("  ct62 mon [on|off]   mirror C3 traffic on this console");
   logLine("  ct62 menu           show the C3 launcher's [SELECT APP] menu");
@@ -1555,6 +1856,8 @@ static void runCmd(char *line, bool quiet) {
   else if (!strcmp(line, "led2"))    cmdLed(1, arg);
   else if (!strcmp(line, "buzz"))    cmdBuzz(arg);
   else if (!strcmp(line, "ct62"))    cmdC3(arg);
+  else if (!strcmp(line, "msh"))     c3MeshRequest();   // CYD: start/refresh the Mesh tab
+  else if (!strcmp(line, "alert"))   cydAlert(arg[0] ? arg : "TEST alert - IO board", 2);
   else if (!strcmp(line, "CYD") || !strcmp(line, "hb")) { /* link chatter */ }
   else if (!quiet) LOGF("?  unknown '%s' - try 'help'", line);
 }
@@ -1636,6 +1939,12 @@ void setup() {
   // 0 = never wait: drop the byte instead of freezing the firmware.
   Serial.setTxTimeoutMs(0);
   delay(150);
+
+  // Tee the ROM console into RTC memory, so a panic's own words ("Guru
+  // Meditation Error: Core 0 panic'ed ... Stack canary ...") survive the reset
+  // for the NEXT boot to forward to the CYD.  Channel 1 - the real console - is
+  // deliberately left alone, so the dump still reads normally here.
+  esp_rom_install_channel_putc(2, crashLogPutc);
   logLine("");
   LOGF("=== GCSio I/O controller %s ===", GCSIO_FW_VER);
   logLine("debug console ready - type 'help'");
@@ -1668,6 +1977,9 @@ void setup() {
   // can never conflict with the CT62.
   Serial1.begin(INPUT_LINK_BAUD, SERIAL_8N1, LINK_RX, LINK_TX);
   Serial2.begin(C3_BAUD, SERIAL_8N1, C3_RX, C3_TX);   // -> U1 HT-CT62
+
+  // The CYD link is up now, so tell it if the LAST boot ended in a crash.
+  reportLastCrash();
 #if GCSIO_GPS
   gpsOn();
 #endif

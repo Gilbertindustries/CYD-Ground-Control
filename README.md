@@ -63,6 +63,24 @@ backpack:
   HUD constantly), and a rapidly repeated identical message only re-arms the
   timer instead of stacking. Click/tap dismisses the banner (instead of opening
   the menu); it also auto-clears when the timer runs out.
+* **IO board crash alert** — if the GCSio S3 resets from a crash, its *next* boot
+  reports it in that same banner, **on whatever screen you are on** (the HUD
+  paints it inside its frame; every other screen gets it as a global overlay with
+  a slow repair tick, so a repaint underneath can't hide it). It sends up to
+  three lines, newest first:
+
+  ```
+  IO board PANIC, core 0
+  Stack canary watchpoint triggered (IDLE0)
+  reset x1 - see its console
+  ```
+
+  The middle line is the **real exception**: a second ROM console channel tees
+  the panic text into RTC memory, so the chip's own words survive the reset.
+  If the tee caught nothing it falls back to the reset reason. `x3` means three
+  crashes in a row — a boot loop, not a one-off. `alert <text>` on the S3 console
+  fires a test pop-up; the register dump + backtrace still go to the S3's own
+  console.
   The banner is repaint-gated like every other region: it is painted when its
   text changes, when the screen was cleared, or when a HUD region underneath it
   actually repainted that frame — **never once per frame** (an early version
@@ -403,12 +421,13 @@ into deltas; short/long click map to select/back. The resistive touch works too
 | **Full list** | move / scroll (adjust while editing) | search row / open group / edit → save | cancel edit → group list → Parameters |
 | **Commands** | move selection | Arm / Disarm / RTL / back | back to Menu |
 | **Map** | back to Menu | back to Menu | back to Menu |
+| **Meshtastic** | scroll the node DB | refresh (re-read the radio) | back to Menu |
 
 Menu items: Resume HUD · **Telemetry ›** (protocol, transport UDP / UDP+IP /
 TCP, port + host IP on a numeric keypad) · **Parameters ›** (basic tuning +
 searchable full list) · **Commands ›** · **Map ›** · **Settings ›**
 (**Network ›** · **LEDs ›** · brightness · dark mode · auto-dim · MSC mode ·
-**Info ›**).
+**Info ›**) · **Meshtastic ›** (boot stage, basic info + node DB).
 
 ## MSC mode - microSD over UART
 
@@ -686,6 +705,38 @@ The C3's firmware is `src/rocketview/ct62-rx/ct62_main.cpp`; it answers
 `ping` / `id` / `echo` / `blink` / `led`, and sends `ct62:hb` every 5 s
 unprompted so the S3 can see it is alive without asking. Its 2 s verbose line
 shows the C3's age (`C3:3s`, or `C3:--` if never heard).
+
+### Meshtastic tab — Menu → Meshtastic
+
+**Starting it.** The C3 is held in reset at power-up (its bring-up browns out
+the rail), so nothing is read from it until you ask. Opening the tab shows a
+prompt — `Start Meshtastic?` / `click:yes  hold:no`. **Yes** hands straight to a
+**boot console**: the CYD sends `ct62 mon on` → `ct62 mesh` → (once the radio
+answers) `ct62 mon off`, and while that runs the S3's own console is mirrored
+onto the screen — 14 lines, newest at the bottom, the whole bring-up exactly as
+it appears in a PC terminal. When the node answers, the console pane hands over
+to the node list by itself. `hold` at the prompt just backs out.
+
+A read-only view of the radio on the CT62, fed entirely by the S3 over the
+input link (`msh:` lines) — the CYD never talks to the radio itself.
+
+* **Boot stage** — what the S3 is doing: `launcher [SELECT APP]` →
+  `booting meshtastic ...` → `opening the proto link ...` → `reading config ...`
+  → `ready` (green), or `no answer - check the link` (red). If the C3 is still
+  held in reset the line reads `radio is held in reset` — and **clicking starts
+  it**.
+* **Node list** — the app's `NODES n` strip with our own node number and the
+  radio's firmware, then one row per node it has heard:
+  `<last4> <short> <snr> dB <hops>h`, `*` = favourite, `>` marks our own. The
+  encoder scrolls and the footer shows the window (`1-9/12`).
+
+The numbers come from the S3 running the Meshtastic **proto** handshake
+(`ct62 proto`, above), decoding `my_info` / `metadata` / `node_info` and
+forwarding them as `msh:` lines. It runs automatically at the end of
+`ct62 mesh`, and on **click** (which sends `msh` back over the link). That
+request also **releases the C3 if it is held in reset**, and is rate-limited to
+one handshake every 3 s — so hammering the button can't flood the link (that
+used to crash the S3). **Hold** returns to the Menu.
 
 **The S3 only has three UARTs** — UART0 (`DEBUG2` console), UART1 (the CYD link)
 and UART2 — and this board wants four serial ports. The CT62 therefore takes

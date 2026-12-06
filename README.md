@@ -1,32 +1,85 @@
-# mavcyd — CYD GCS
+# mavcyd — CYD Ground Control Station
 
-Ground Control Station firmware for the **ESP32-CYD (ESP32-2432S028R)** —
-2.8" 240×320 resistive-touch display (ST7789) — plus an **RP2040 (Pico) input
-controller** on UART, because the CYD's resistive touch is poor and its free
-GPIOs are scarce.
+A **complete, handheld, battery-powered ground control station** — not a firmware
+sample. Three boards, a LoRa radio, a GPS and a 1S Li-ion cell, assembled into one
+device you switch on and fly with.
 
-    +---------------------+
-    |  ESP32-CYD          |   2.8" TFT GCS: artificial-horizon HUD,
-    |                     |   WiFi connect (ELRS backpack), telemetry
-    +----------+----------+
-               |  UART 115200  (CYD GPIO27 TX / GPIO22 RX)
-    +----------+----------+          ~ ~ WiFi (UDP 14550) ~ ~
-    |  RP2040 Pico        |          ELRS TX Backpack  → CRSF telemetry
-    +---------------------+
+It speaks **CRSF** (the ELRS TX backpack, over WiFi), **MAVLink** (UDP or TCP, to
+ArduPilot/PX4) and **MSP**; renders a live artificial-horizon HUD on a 2.8"
+touchscreen; walks the vehicle's parameter table; carries a second, long-range
+link over a **LoRa mesh** (Meshtastic); and reports its own battery, position and
+health throughout.
 
-Hardware designed by humans
+    ┌───────────────────────────┐
+    │  CYD — ESP32-2432S028R    │  2.8" 240x320 ST7789 + resistive touch
+    │  the GCS UI               │  HUD · map · params · commands · mesh
+    │  WiFi + telemetry uplink  │
+    └────────────┬──────────────┘
+                 │  UART 115200  (the input link)
+    ┌────────────┴──────────────┐        ┌──────────────────────┐
+    │  GCSio — ESP32-S3         │──UART──│  CT62 — ESP32-C3FN4  │
+    │  every control, every rail│        │      + SX1262 LoRa   │
+    │  encoder · switches       │        └──────────────────────┘
+    │  battery · chargers       │
+    │  +5 V rail · LEDs         │
+    │  buzzer · GPS (u-blox M6) │
+    └───────────────────────────┘
 
-Software not so much... 
+            ~ ~ ~  WiFi (UDP 14550)  ~ ~ ~
+            ELRS TX Backpack  →  CRSF telemetry
+
+*Hardware designed by humans. Software mostly by an AI, under supervision.*
+
+## The device
+
+Two processors do the work, one does the radio, one does the timing.
+
+| board | chip | what it owns |
+|---|---|---|
+| **CYD** | ESP32 (2432S028R) | the screen and the UI, and the **WiFi uplink** — the only radio here that carries telemetry |
+| **GCSio** | ESP32-S3-WROOM-1 | every physical control and every power rail: rotary encoder + push switch, SW2, battery (INA219, ADC fallback) and both chargers, the **switchable +5 V rail**, two LED outputs, a buzzer, the GPS, and the CT62 link. Also the debug console |
+| **CT62** | ESP32-C3FN4 + SX1262 | the **LoRa radio** — Meshtastic, or RocketView's own RX firmware |
+| **GPS** | u-blox M6 Neo | position, on the S3's UART0 |
+
+The split is deliberate. The CYD's resistive touch is poor and its free GPIOs are
+scarce, so no physical control lives there — the encoder and switches are on the
+GCSio, which also owns the power path. That board can therefore cut the CYD's 5 V
+rail, measure the pack, and keep talking to the radio with the screen dark.
+
+### What it does
+
+* **Live flight HUD** — artificial horizon, speed/altitude/vario, GPS, link and
+  battery, drawn from real telemetry rather than a mock.
+* **Three vehicle protocols** — CRSF, MAVLink and MSP, auto-detected and
+  switchable; UDP, TCP, or UDP pinned to one host IP.
+* **Parameter table** — walks and caches the FC's full parameter list, with
+  search, groups and set-by-name.
+* **Commands** — arm/disarm, modes, and a generic `COMMAND_LONG` from the screen.
+* **Map** — live vehicle position over a geography it refuses to draw wrongly.
+* **LoRa mesh** — the Meshtastic node list, node detail with hops/battery/sensor
+  telemetry, and two-way messaging, as a second link with no WiFi at all.
+* **Its own vitals** — pack voltage and current, charge state, internal
+  resistance, GPS fix, and a power page showing what the INA219 actually sees.
+* **Controls** — a rotary encoder with push, a second button, two LED outputs and
+  a buzzer, all on the IO board; plus touch where it helps.
+* **MicroSD / MSC** — the CYD can present itself as a mass-storage device.
 
 ## Firmware
 
+Five build environments, one per processor. Only the first two are the GCS
+itself; the rest are the radio's own MCUs.
+
 | Environment | Board | Source | Role |
 |---|---|---|---|
-| `esp32-cyd` | ESP32-CYD | `src/main.cpp` + `crsf.h` + `horizon.h` | HUD, WiFi connect, telemetry |
-| `rp2040-pico` | Raspberry Pi Pico | `src/pico_main.cpp` | input events over UART |
+| `esp32-cyd` | ESP32-CYD | `src/main.cpp`, `mesh_ui.cpp`, `crsf.h`, `mavlink.h`, `horizon.h` | the GCS UI, WiFi and telemetry |
+| `esp32-s3-gcsio` | ESP32-S3 | `src/gcsio-fw/gcsio_main.cpp` | controls, power, battery, GPS, console |
+| `esp32-c3-ct62` | ESP32-C3 | `src/rocketview/ct62-rx/` | RocketView's LoRa RX firmware |
+| `esp32-c3-ct62-launcher` | ESP32-C3 | `src/rocketview/ct62-launcher/` | picks Meshtastic or RocketView at boot |
+| `rp2040-pico` | RP2040 | `src/pico_main.cpp` | **superseded** by the GCSio; kept for the original build |
 
-The CYD side parses **CRSF** telemetry (`src/crsf.h`) and draws the artificial
-horizon (`src/horizon.h`). Input-link protocol is in `src/input_link.h`.
+The CYD↔GCSio UART protocol is specified in `src/input_link.h`. Start with
+[Build & flash](#build--flash) if you just want it running, or
+[The device](#the-device) onward for how it is put together.
 
 ## GCS HUD (CYD)
 

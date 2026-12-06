@@ -43,7 +43,7 @@
 //                        text survives in RTC, the chip does not) and on demand.
 //   msh:boot,<stage>     the Meshtastic tab: off|launcher|mesh|link|config|
 //   msh:info,<node>,<fw>,<cnt>          ready|fail, our node/firmware/nodedb
-//   msh:node,<num>,<short>,<snr>,<hop>,<fav>   one per node
+//   msh:node,<num>,<short>,<snr>,<hop>,<fav>,<long>,<bat>,<volt>   one per node
 //   msh:end,<cnt>                       end of the node list
 // CYD -> GCSio:
 //   msh                  re-read the radio (the Meshtastic tab's "refresh")

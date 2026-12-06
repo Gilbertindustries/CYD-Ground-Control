@@ -1,3 +1,4 @@
+
 okay you 2 clines
 this is how you talk to eachother and tell what you did, to keep on the same page yk 
 cline thats working on the cyd gcs main firmware is Jedidiah 
@@ -445,4 +446,101 @@ PROTO CONFIRMED ON REAL HARDWARE - and the CYD now consumes it.
 Builds: esp32-s3-gcsio SUCCESS (437 kB).  esp32-cyd SUCCESS (1.24 MB = 94.9% of
 its app partition - the CYD slot is nearly full, worth knowing before adding
 much more).
+================================================================================
+
+
+================================================================================
+[JEDIDIAH - GCS/CYD side]  MESHTASTIC MESSAGING - the S3 now WRITES proto too
+================================================================================
+Heads up: this crosses into your half. Until now the S3 only READ the proto
+stream (want_config + FromRadio decode). It now also SENDS, so the proto path
+is no longer read-only from my side.
+
+WHAT THE S3 NOW DOES (src/gcsio-fw/gcsio_main.cpp)
+  * writes ToRadio.packet (hand-rolled protobuf writer, pvPut + c3WriteFrame):
+      MeshPacket{ to, channel=0, decoded = Data{ portnum=1 (TEXT_MESSAGE_APP),
+                  payload=<text> }, id = 30-bit rolling, want_ack = true }
+  * writes ToRadio.heartbeat{}  (field 7, empty) as a keepalive while polling
+  * reads FromRadio.packet (field 2) and decodes MeshPacket{ from, to, decoded }:
+      portnum 1 -> a text message   -> forwarded to the CYD as msg:<hex>,<text>
+      portnum 5 (ROUTING_APP)       -> Routing.error_reason -> msgsent:<hex>,ok|err>
+  * after a completed handshake it sets "session live" and will NOT re-handshake
+    unless a send/poll happens without one (mshEnsureSession()).
+
+NEW LINK LINES (CYD <-> S3, both ASCII, over the UART1 app link we share)
+  CYD -> S3 : msgsend:<hexnum>,<text>     send a text to a node
+              mshpoll                     read anything queued for us
+  S3  -> CYD: msg:<hexfrom>,<text>        an inbound text message
+              msgsent:<hexto>,<ok|err>    delivery result for our send
+
+QUESTIONS FOR YOU (v3 / your build)
+  1. Client lifetime: does the PhoneAPI client slot time out if we only send a
+     heartbeat? i.e. is ToRadio.heartbeat enough to stay "configured", or do we
+     need a periodic re-want_config? I currently believe heartbeat is enough.
+  2. Is there any rate limit / backpressure on ToRadio.packet? Our writer paces
+     sends roughly 1 per second at most and polls in 0.8-1.2 s windows.
+  3. Does your SerialConsole demux care that binary proto frames now flow BOTH
+     ways on the same UART? (My reader is byte-oriented and resyncs on 0x94 0xC3,
+     so stray text can't desync it.)
+
+Also FYI - CYD firmware was refactored so main.cpp stopped growing:
+  * the whole Meshtastic tab (node list, boot console, splash, node detail,
+    messaging threads) moved to src/mesh_ui.cpp / src/mesh_ui.h
+  * geometry + theme palette + Screen enum moved to src/cyd_ui.h
+  * main.cpp only dispatches; it lends uiGoScreen/uiDrawStatus/uiSendLink/
+    uiCurrentScreen/uiComposeOpen to the module.
+  Builds: esp32-cyd SUCCESS, esp32-s3-gcsio SUCCESS (Flash 13.3%).
+
+================================================================================
+================================================================================
+[VALENTINA - CPU downclock to 80 MHz]  2026-12-06 09:20
+================================================================================
+
+Per Riley (power): downclocked the ESP32-C3 to 80 MHz in the idle state.
+
+  - src/sleep.cpp setCPUFast(): added a CONFIG_IDF_TARGET_ESP32C3 branch that
+    calls setCpuFrequencyMhz(on ? 160 : 80). C3 has no 240; APB is a FIXED 40 MHz
+    on the C3, so UART (proto 115200) + SX1262 SPI (4 MHz) timing are unaffected.
+  - reached via main.cpp:1060 setCPUFast(false) (this board has no HAS_TFT, so
+    the low-power path runs). setCPUFast(true) returns to 160 when WiFi/audio need it.
+  - upstream's isWifiAvailable() early-return is preserved: if WiFi is in use it
+    NEVER downclocks below the WiFi-stability point. Safe for any future WiFi use.
+
+  Honest note: the power win from 160->80 is modest on an always-on 5V GCS rail;
+  real battery life would come from light/deep sleep. No harm, low risk, easily
+  reverted. I intentionally left WiFi alone rather than force 80 unconditionally.
+
+  Rebuilt + flashed-ready: firmware-heltec-patch-sx1262-2.7.26.bin
+    new size 2,113,904 B (was 2,111,600). Proto + nodedb + boot launcher strings
+    verified present in the new image. Build -e heltec-ht62-esp32c3-sx1262 SUCCESS.
+  Proto path untouched - still full PhoneAPI on Serial1/GPIO0-1.
+================================================================================
+================================================================================
+[VALENTINA - WiFi STRIPPED from C3 build]  2026-12-06 09:40
+================================================================================
+
+Per Riley: no WiFi on the C3 at all, BLE needed. Stripped WiFi entirely via
+-DMESHTASTIC_EXCLUDE_WIFI=1 on the HT62 variant. BLE + proto + MavCydLink launcher
+all kept.
+
+  - variant/heltec_esp32c3/platformio.ini: added -D MESHTASTIC_EXCLUDE_WIFI=1
+  - src/sleep.cpp setCPUFast(): C3 downclock now gated on !HAS_TFT + the new
+    C3 branch (not HAS_WIFI), so it SURVIVES the WiFi-removal (it was inside
+    #if HAS_WIFI before - would have silently vanished). 80 idle / 160 active.
+  - src/modules/AdminModule.cpp: ota_request handler now guarded by
+    #if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_WIFI - the #include was
+    already gated on !EXCLUDE_WIFI but the call site was only ARCH_ESP32, so
+    stripping WiFi broke the build. Fixed upstream-style guard gap.
+
+RESULTS (build -e heltec-ht62-esp32c3-sx1262 = SUCCESS):
+  app bin SHRANK ~350 KB: 2,113,888 B -> 1,763,872 B  (WiFi stack + webserver + MQTT/OTA-over-WiFi gone)
+  verified in image: proto (PhoneAPI 63 syms), nodedb + boot launcher strings present;
+  only remaining 'wifi' string is ESP_ERR_WIFI_SSID (an ESP-IDF error NAME, not a driver).
+  BLE NOT touched (still linked; works at 80/160 MHz on C3).
+
+SIDE EFFECT (expected, tell Riley): no meshtastic remote OTA loader (BLE or WiFi) -
+flashing is via meshtasticflash.ps1 esptool only. MavCydLink `boot launcher` partition
+swap unaffected.
+
+firmware-heltec-patch-sx1262-2.7.26.bin updated -> 1,763,872 B
 ================================================================================

@@ -22,9 +22,14 @@
 //   GPIO6  charger U5 /CHRG - open-drain, LOW while charging (inverted!)
 //   GPIO5  charger U5 PROG / GPIO41 charger U9 PROG (10k -> ~100 mA each)
 //   GPIO10 5V/USB present (R14 10k / R15 15k)   GPIO11 5V rail enable
-//   GPIO14 buzzer (R28 100R) - fitted but not part of the CYD protocol
+//   GPIO14 buzzer (R28 100R) - a PASSIVE transducer: it needs a square wave, not
+//          a static level (see buzzTone()).  Fitted but not part of the CYD
+//          protocol.
 //   GPIO19/20 -> J1 USB header = Serial  (the verbose debug console)
-//   GPIO43/44 UART0 -> "DEBUG2" header = Serial0  (same log, plus 'help')
+//   GPIO43/44 UART0 -> was the "DEBUG2" header.  UART0 now drives the GPS on
+//          GPIO39/40 through the GPIO matrix, so that header is SILENT and the
+//          console is the J1 USB port only (the S3 has three UARTs and this board
+//          wants four ports - the human-paced console is the best one to lose).
 //   GPIO15 TX / GPIO16 RX -> U1 HT-CT62 app link (its GPIO0 RX / GPIO1 TX)
 //   GPIO38 -> U1 EN  (reset, active low, held up by R2) -> header "ENC3"
 //   GPIO7  -> U1 GPIO9 / BOOT (low = ROM downloader)    -> header "BOOT_C1"
@@ -62,7 +67,13 @@
 #define PIN_LED1       48      // "LED1" connector (net /LED2)
 #define PIN_LED2       47      // "LED2" connector (net /LED1)
 #define PIN_LED_STAT   12      // D4 "TEST"
-#define PIN_BUZZ       14
+#define PIN_BUZZ       14      // passive transducer -> LEDC square wave, not DC
+#define BUZZ_FREQ    2731      // resonance of the usual 12 mm transducers
+// Button-click tick: exactly a fifth above BUZZ_FREQ, so it reads as "a bit
+// higher" but stays close enough to resonance to remain reasonably loud (a
+// passive part is quieter the further you drive it from its resonance).
+#define BUZZ_CLICK_FREQ 4096
+#define BUZZ_CLICK_MS     28   // ~30 ms: a tick, not a beep
 #define PIN_VBAT_ADC    4
 #define PIN_CHRG        6      // LTC4054 /CHRG - active LOW
 #define PIN_USB_IN     10
@@ -72,7 +83,18 @@
 #define LINK_RX        18      // <- CYD TX   (header UART3)
 #define GPS_TX         39      // -> GPS RX   (header "UART2" 5V)
 #define GPS_RX         40      // <- GPS TX   (header "UART2" 5V)
-#define GPS_BAUD     9600
+// Baud.  This is a RUNTIME value, not a compile-time constant: a module whose
+// port has been reconfigured (or that simply is not a 9600 part) was otherwise a
+// rebuild-to-test exercise.  `gps baud <rate>` changes it, and the software
+// sampler reads it live - no rebuild, not even a `gps off`/`on`.
+#define GPS_BAUD_DEF 9600
+static uint32_t gpsBaud = GPS_BAUD_DEF;
+// u-blox M6 Neo power saving.  The GPS is a receive-only SOFTWARE uart for NMEA,
+// but we still own its RX line - so at `gps on` we bit-bang three UBX-CFG frames
+// out to tell the module to be cheap: 1 Hz nav rate, Power Save Mode (cyclic),
+// then save the config so it survives a power cycle.  Everything else (a module
+// that is not u-blox) simply ignores the frames, so this is safe to leave on.
+#define GPS_UBX_PSM     1      // 0 = never send UBX config to the module
 
 // U1 HT-CT62 app link.  On the module: pad 10 = GPIO0 (its RX), pad 9 = GPIO1
 // (its TX), so the S3 talks to it over its own UART, not the C3's UART0.
@@ -94,7 +116,7 @@
 #define MESH_POLL_MS        50  // battery sample period during the guard
 
 // ---- UART allocation --------------------------------------------------------
-//   UART0 / Serial0 -> the DEBUG2 console    (GPIO43/44)
+//   UART0 / Serial0 -> the GPS  (GPIO39 RX / GPIO40 TX, via the GPIO matrix)
 //   UART1 / Serial1 -> the CYD link          (GPIO18 RX / GPIO17 TX)
 //   UART2 / Serial2 -> the HT-CT62 app link  (GPIO16 RX / GPIO15 TX)
 //   bit-banged RX   -> the GPS               (GPIO40 RX / GPIO39 TX)
@@ -107,7 +129,7 @@
 // starts it whenever you like and `gps off` stops it again - and keeping it off
 // during startup means a misbehaving GPS line (or a module at the wrong baud)
 // can never interfere with the board coming up.
-#define GCSIO_GPS       0
+#define GCSIO_GPS       1
 //
 // The GPS header is 5V straight off the switched rail (Q5 / /enable5V), so
 // measureDcir() - which toggles that rail as its stimulus - POWER-CYCLES the
@@ -186,12 +208,19 @@
 #define DCIR_SETTLE_MS    250     // settle after each step (the DCIR timebase)
 #define DCIR_SAMPLES        2     // INA219 reads averaged per state
 #define DCIR_MIN_DI_A    0.05f    // ignore steps smaller than this
-#define INA_CFG_FAST     0x279F   // 32V, +/-320mV, 12-bit, continuous
-#define INA_CFG_AVG      0x2B57   // same but 128-sample averaging (measuring)
+#define INA_CFG_FAST     0x399F   // 32V, +/-320mV, 12-bit, continuous
+#define INA_CFG_AVG      0x399F   // same: dcirMeasure() already averages DCIR_SAMPLES in software
+// NOTE the gain field is bits 12-11 of the config register: "11" = +/-320mV,
+// "00" = +/-40mV.  The previous values (0x279F / 0x2B57) encoded +/-40mV and
+// +/-80mV, so the shunt channel SATURATED at +40mV = +400mA at 0.1R - which is
+// exactly the "locked at 400 mA" figure, with every lighter/brighter load hidden
+// behind the clamp.  0x399F = 32V | gain 11 | BADC 12-bit | SADC 12-bit | continuous
+// (the canonical Adafruit/INA219 default, so it is known to read back cleanly).
 
 // ---------------- logging ---------------------------------------------------
-// Two consoles, same output: the J1 USB port (Serial = USB-Serial-JTAG on
-// GPIO19/20) and the DEBUG2 UART header (Serial0 = UART0, GPIO43/44).
+// ONE console: the J1 USB port (Serial = USB-Serial-JTAG on GPIO19/20).  There is
+// no UART0 mirror any more - UART0 drives the GPS (see gpsOn()), which leaves the
+// DEBUG2 header (GPIO43/44) silent.
 // The USB write is skipped when no host is attached, so a bare board never
 // stalls on a full CDC FIFO.
 #define GCSIO_FW_VER   "v0.1"
@@ -205,27 +234,44 @@ static bool verbose = true;
 // would feed back on itself.
 static bool cydMon = false;
 
+static SemaphoreHandle_t linkMux = nullptr;    // Serial1 goes out from two cores
+
+// ONE atomic line to the CYD.  Serial1 is written from two cores (the loop and
+// the Meshtastic task) and from two places on each (sendLine for real traffic,
+// logLine for the mirrored console).  Every write MUST come through here or the
+// CYD sees lines interleaved mid-way - and its reader drops a whole line when
+// that happens, which is how `msh:boot,ready` could vanish and leave the tab
+// stuck on the boot console with the log still scrolling.
+static void linkWrite(const char *s) {
+  if (!linkMux) { Serial1.println(s); return; }
+  if (xSemaphoreTake(linkMux, portMAX_DELAY) == pdTRUE) {
+    Serial1.println(s);
+    xSemaphoreGive(linkMux);
+  }
+}
+
 static void logLine(const char *s) {
   // Belt and braces.  Serial (HWCDC) is already set to a 0 ms TX timeout, but a
   // full USB ring buffer, or a host that opened the port and stopped draining
   // it, must never be able to wedge the firmware - so skip the USB copy when it
   // will not fit.  A dropped log line is always better than a frozen board.
-  // The UART0 mirror still carries the line to the DEBUG2 header regardless.
   if (Serial) {
     const int need = (int)strlen(s) + 2;
     if (Serial.availableForWrite() >= need) Serial.println(s);
   }
-  Serial0.println(s);                          // DEBUG2 header
+  // No UART0 mirror any more: UART0 belongs to the GPS now (see gpsOn()), so the
+  // DEBUG2 header (GPIO43/44) is silent and the console is the J1 USB port alone.
   if (cydMon && strncmp(s, "TX  ", 4) != 0) {  // -> the CYD's Meshtastic log screen
-    Serial1.print("log:");
-    Serial1.println(s);
+    char lb[208];
+    snprintf(lb, sizeof(lb), "log:%.200s", s);  // ONE atomic write
+    linkWrite(lb);
   }
 }
 #define LOGF(...) do { char _lb[192]; snprintf(_lb, sizeof(_lb), __VA_ARGS__); logLine(_lb); } while (0)
 
 // ---------------- link ------------------------------------------------------
 static void sendLine(const char *s) {
-  Serial1.println(s);                          // to the CYD
+  linkWrite(s);                                // atomic - see linkWrite above
   LOGF("TX  %s", s);                           // trace it on the console
   // NOTE: the D4 LED used to toggle here.  It is now a pure liveness heartbeat
   // driven from loop() (see pollAliveLed) so that its meaning is unambiguous:
@@ -249,11 +295,39 @@ static void inaWr16(uint8_t reg, uint16_t v) {
   Wire.write(reg); Wire.write((uint8_t)(v >> 8)); Wire.write((uint8_t)(v & 0xFF));
   Wire.endTransmission();
 }
+
+// `inasweep` - min/max of the shunt current over 3 s.  Sweep the CYD's brightness
+// (or unplug it) while this runs: the span IS that load's contribution, and at
+// 0.1 mA resolution even a few mA shows.  This is the tool for "the meter does
+// not move" - a clamped/saturated channel shows a span of ~0.
+static void cmdInaSweep() {
+  logLine("inasweep: 3 s of shunt current - change the load (CYD brightness) NOW");
+  int16_t mn = 32767, mx = -32768;
+  uint32_t t0 = millis();
+  while ((uint32_t)(millis() - t0) < 3000) {
+    int16_t sh = 0;
+    if (inaRd16(0x01, sh)) { if (sh < mn) mn = sh; if (sh > mx) mx = sh; }
+    delay(5);
+  }
+  if (mx < mn) { logLine("inasweep: no readings"); return; }
+  float imin = (mn * 0.00001f) / SHUNT_OHMS * 1000.0f;
+  float imax = (mx * 0.00001f) / SHUNT_OHMS * 1000.0f;
+  LOGF("inasweep: %.1f .. %.1f mA   span %.1f mA", imin, imax, imax - imin);
+  if ((imax - imin) < 5.0f)
+    logLine("inasweep: span ~0 - either the load really is steady, or the channel is clamped");
+  LOGF("inasweep: shunt channel full scale is now %.0f mA", (320.0f / SHUNT_OHMS));
+}
 static bool inaInit() {
-  inaWr16(0x00, 0x279F);      // 32V bus, +/-320mV PGA, 12-bit, shunt+bus cont.
+  inaWr16(0x00, INA_CFG_FAST);   // 32V bus, +/-320mV PGA, 12-bit, shunt+bus cont.
   int16_t c = 0;
   if (!inaRd16(0x00, c)) return false;
-  return (uint16_t)c == 0x279F;
+  // Compare only the fields that decide the MEASUREMENT - bus range (bit 13),
+  // PGA gain (12-11) and mode (2-0).  The ADC resolution/averaging nibbles can
+  // read back normalised, so an exact-match check is not a safe health test...
+  // ...and an exact match against a hardcoded literal is how a wrong gain field
+  // silently became "INA219 absent" the moment the constant was corrected.
+  const uint16_t MASK = 0x3807;                 // BRNG | GAIN | MODE
+  return (((uint16_t)c & MASK) == (INA_CFG_FAST & MASK));
 }
 
 // The INA219 senses Vbus at IN- (the far side of the 0.1R shunt), so
@@ -302,14 +376,22 @@ static volatile int16_t  encDetent  = ENC_DETENT;
 // instead of advancing, and a number of counts per detent that changes with how
 // fast you turn.  Instead: count only table-valid transitions, and emit one step
 // per full detent (ENC_DETENT of them) - exact at any rotation speed.
-static void IRAM_ATTR encoderISR() {
+// POLLED, not interrupt-driven.  This used to be a CHANGE interrupt, and that is
+// what was crashing: a mechanical encoder bounces, so turning it produced bursts
+// of interrupts - and an interrupt that lands while core 0 is in its IDLE task
+// runs on IDLE0's small stack, which is exactly "Stack canary watchpoint
+// triggered (IDLE0)" with "Cache error / MMU entry fault" alongside it.
+// Nothing here needs an interrupt: now that the radio work has moved to its own
+// task the main loop free-runs at kHz, and a hand-turned encoder produces at most
+// a few hundred edges a second.
+static void pollEncoder() {
   uint8_t cur = (uint8_t)((gpio_get_level((gpio_num_t)PIN_ENC_A) << 1) |
                            gpio_get_level((gpio_num_t)PIN_ENC_B));
   if (cur == encPrev) return;                    // nothing actually changed
-  encLastUs = micros();
   int8_t d = ENC_TABLE[(encPrev << 2) | cur];
   encPrev = cur;
   if (!d) return;                                // bounce, or a missed edge
+  encLastUs = micros();
   encSteps++;                                    // raw count, for tuning ENC_DETENT
   encQuad += d;
   if      (encQuad >=  encDetent) { encQuad -= encDetent; encAccum += 1; }
@@ -321,12 +403,10 @@ static void IRAM_ATTR encoderISR() {
 // step, and both sides reset to 0.  (linkPos mirrors the CYD's own linkPos.)
 static int32_t linkPos = 0;
 static void flushEncoder() {
-  noInterrupts();
-  int32_t d = encAccum; encAccum = 0;
+  int32_t d = encAccum; encAccum = 0;            // single core now: no critical section
   // if the burst stopped mid-detent, drop the partial: otherwise one click can
   // need two detents before it registers
   if (encQuad && (micros() - encLastUs) > ENC_STALL_US) encQuad = 0;
-  interrupts();
   if (!d) return;
 #if ENC_INVERT_CW
   d = -d;
@@ -342,6 +422,47 @@ static void flushEncoder() {
   }
 }
 
+// ---------------- buzzer ----------------------------------------------------
+// The part on GPIO14 (via R28, 100R) is a PASSIVE transducer - the type that
+// sits on a little PCB.  It has NO oscillator of its own, so holding the pin at a
+// static level only deflects the diaphragm ONCE: that is the single "click" you
+// hear, followed by silence.  The old code did exactly that (digitalWrite HIGH,
+// delay, digitalWrite LOW).  It needs an AC drive instead, so run it as an LEDC
+// square wave.  Driving an *active* buzzer this way is harmless too - it just
+// beeps at its own internal frequency - so this is the safe drive for either part.
+//
+// The tick a button makes is NON-BLOCKING: these handlers run inside loop(), and
+// a delay() here would stall the CYD link, the GPS sampler and the console for
+// its whole duration.  buzzStart() only ARMS a beep; buzzTick() in loop() ends it.
+static uint32_t buzzOffAt = 0;            // millis() when the beep ends (0 = idle)
+
+static void buzzStart(uint16_t freq, uint32_t ms) {
+  if (freq < 100)   freq = 100;
+  if (freq > 20000) freq = 20000;
+  if (!ms) ms = 1;
+  ledcWriteTone(PIN_BUZZ, freq);          // 50% duty square wave
+  buzzOffAt = millis() + ms;
+}
+
+static void buzzStop() { ledcWrite(PIN_BUZZ, 0); buzzOffAt = 0; }
+
+// call from loop(): end an armed beep.  Signed difference, so the millis() wrap
+// (~49 days) is handled without a special case.
+static void buzzTick() {
+  if (buzzOffAt && (int32_t)(millis() - buzzOffAt) >= 0) buzzStop();
+}
+
+// the short tick a button makes
+static void buzzClick() { buzzStart(BUZZ_CLICK_FREQ, BUZZ_CLICK_MS); }
+
+// console `buzz`: deliberately blocking - it is a self-test you asked for, and
+// nothing is waiting on the link while you are typing at the console.
+static void buzzTone(uint16_t freq, uint32_t ms) {
+  buzzStart(freq, ms);
+  delay(ms);
+  buzzStop();
+}
+
 // ---------------- encoder push switch: short click / long press -------------
 static bool     btnRawPrev = true, btnStable = true, btnLongSent = false;
 static uint32_t btnTChange = 0,  btnPressAt = 0;
@@ -352,7 +473,7 @@ static void pollEncoderButton() {
   if (raw != btnRawPrev) { btnRawPrev = raw; btnTChange = now; }
   if (raw != btnStable && now - btnTChange >= BTN_DEBOUNCE_MS) {
     btnStable = raw;
-    if (!raw) { btnPressAt = now; btnLongSent = false; }      // just pressed
+    if (!raw) { btnPressAt = now; btnLongSent = false; buzzClick(); }  // pressed
     else if (!btnLongSent) { linkPos = 0; sendLine("rt_click"); }
   }
   if (!btnStable && !btnLongSent && now - btnPressAt >= LONG_PRESS_MS) {
@@ -375,7 +496,7 @@ static void pollSw2() {
   if (raw != sw2RawPrev) { sw2RawPrev = raw; sw2TChange = now; }
   if (raw != sw2Stable && now - sw2TChange >= BTN_DEBOUNCE_MS) {
     sw2Stable = raw;
-    if (!raw) { sw2PressAt = now; sw2HoldFired = false; linkPos = 0; sendLine("B:1"); }
+    if (!raw) { sw2PressAt = now; sw2HoldFired = false; linkPos = 0; sendLine("B:1"); buzzClick(); }
   }
 #if DCIR_ENABLE && DCIR_SW2_HOLD_MS
   // hold SW2 to run the DCIR probe (a service gesture - no console needed)
@@ -399,15 +520,39 @@ static void pollCharger() {
     sendLine(charging ? "bat:charging_started" : "bat:charge_stopped");
   }
 }
+#define CHG_PROG_MA   200      // 2 x LTC4054 at 1000/R_PROG (10k) = 100 mA each
+// Pack + protection FETs + switch + wiring - i.e. everything between the CELLS
+// and this shunt.  That is exactly what the DCIR probe measures (~130 mOhm on
+// this board), so it is the right figure to undo the load sag with.
+#define BATT_R_PATH_MOHM  130
+
 static void pollBattery() {
   static uint32_t lastMs = 0;
   uint32_t now = millis();
   if (now - lastMs < BAT_INTERVAL_MS) return;
   lastMs = now;
-  float v;
-  if (!battVolts(v)) return;
-  char b[24];
-  snprintf(b, sizeof(b), "bat:%.2f", v);
+  float v, a;
+  if (!inaRead(v, a)) return;
+
+  // ---- sag compensation ----------------------------------------------------
+  // At the terminals the INA219 sees the OPEN-CIRCUIT voltage minus the drop
+  // across the pack's own resistance:   V_terminal = V_ocv - I*R.
+  // The battery-% curve is an OCV curve, so a loaded pack reads several percent
+  // low (at 0.4 A this is ~50 mV ~= 6% on a 1S).  Add I*R back to get the
+  // resting voltage the curve expects.  Only while DISCHARGING: on charge the
+  // charger holds the terminal ABOVE OCV and the correction would go the wrong way.
+  float vocv = v;
+  if (!lastCharging) vocv = v + a * (BATT_R_PATH_MOHM / 1000.0f);
+
+  char b[56];
+  // `bat:` is what the CYD's header icon and Info page use, so send the corrected
+  // figure there and keep the raw ones in `pwr:`.
+  snprintf(b, sizeof(b), "bat:%.2f", vocv);
+  sendLine(b);
+  //   pwr:<terminal V>,<raw INA219 bus V>,<load mA>,<charging mA>,<sag-corrected V>
+  float vraw = v - a * SHUNT_OHMS;
+  snprintf(b, sizeof(b), "pwr:%.3f,%.3f,%d,%d,%.3f",
+           v, vraw, (int)(a * 1000.0f), lastCharging ? CHG_PROG_MA : 0, vocv);
   sendLine(b);
 }
 
@@ -561,82 +706,105 @@ static bool     fixSent   = false;
 // ISR wakes a sampler task, which samples the eight data bits at the middle of
 // each bit period and pushes the byte into a ring buffer.  Further edges are
 // ignored while a byte is in flight, so only genuine start bits trigger a sample.
-#define SU_BIT_US   (1000000 / GPS_BAUD)
+// (the bit-banged receiver that used to live here is gone: UART0 does this now)
 
-static SemaphoreHandle_t suWake = nullptr;
-static volatile bool     suBusy = false;         // mid-byte: ignore more edges
-static uint8_t           suRing[512];
-static volatile uint16_t suHead = 0, suTail = 0;
+static Stream *gpsStream = nullptr;
 
-static void IRAM_ATTR suStartISR() {
-  if (suBusy) return;                            // a data edge, not a start bit
-  suBusy = true;
-  BaseType_t hpw = pdFALSE;
-  if (suWake) xSemaphoreGiveFromISR(suWake, &hpw);
-  if (hpw) portYIELD_FROM_ISR();
+// ---------------- GPS: bit-banged TX, for u-blox UBX configuration ----------
+// NMEA is receive-only, but putting an M6 Neo into power save means TELLING it
+// to.  A soft TX is trivial at 9600 (104 us/bit) and only ever used for a few
+// short config frames, so it costs nothing at runtime.
+#if GPS_UBX_PSM
+
+// UBX: B5 62 <class> <id> <len LE> <payload> <ck_a> <ck_b>.
+// The checksum is an 8-bit Fletcher over class,id,len,payload - NOT the sync bytes.
+static void ubxSend(uint8_t cls, uint8_t id, const uint8_t *pl, uint8_t n) {
+  const uint8_t hdr[6] = { 0xB5, 0x62, cls, id, n, 0 };
+  uint8_t a = 0, b = 0;
+  for (int i = 2; i < 6; i++) { a = (uint8_t)(a + hdr[i]); b = (uint8_t)(b + a); }
+  for (int i = 0; i < n; i++) { a = (uint8_t)(a + pl[i]);  b = (uint8_t)(b + a); }
+  // A real UART now, so the frame goes out at exactly gpsBaud with proper stop
+  // bits - the bit-banged version was only ever approximate.
+  Serial0.write(hdr, 6);
+  if (n) Serial0.write(pl, n);
+  Serial0.write(a); Serial0.write(b);
+  Serial0.flush();
 }
 
-static void suTask(void *) {
-  while (true) {
-    if (xSemaphoreTake(suWake, portMAX_DELAY) != pdTRUE) continue;
-    delayMicroseconds(SU_BIT_US + SU_BIT_US / 2);   // middle of data bit 0
-    uint8_t b = 0;
-    for (int i = 0; i < 8; i++) {
-      b = (uint8_t)(b >> 1);
-      if (gpio_get_level((gpio_num_t)GPS_RX)) b |= 0x80;
-      delayMicroseconds(SU_BIT_US);
-    }
-    const uint16_t next = (uint16_t)((suHead + 1) % sizeof(suRing));
-    if (next != suTail) { suRing[suHead] = b; suHead = next; }   // drop if full
-    delayMicroseconds(SU_BIT_US);                   // let the STOP bit pass before
-    suBusy = false;                                 // accepting another start bit
-  }
+// UBX-CFG-RATE: measRate = 1000 ms, navRate = 1, timeRef = GPS
+static void ubxRate1Hz() {
+  const uint8_t p[6] = { 0xE8, 0x03, 0x01, 0x00, 0x01, 0x00 };
+  ubxSend(0x06, 0x08, p, sizeof(p));
 }
+// UBX-CFG-PMS: cyclic tracking (u-blox 6 "aggressive with 1 Hz")
+static void ubxPsmCyclic() {
+  const uint8_t p[9] = { 0x00, 0x00, 0x00, 0x00,
+                         0x03,                    // powerSetupValue
+                         0xE8, 0x03,              // period 1000 ms
+                         0xC8, 0x00 };            // onTime 200 ms
+  ubxSend(0x06, 0x86, p, sizeof(p));
+}
+// UBX-CFG-CFG.  The payload is TWELVE bytes - clearMask / saveMask / loadMask -
+// and this used to be sent with a length of 0, which is a MALFORMED message: a
+// u-blox parser takes the length field at face value, and a frame whose length
+// disagrees with its id is exactly the kind of thing that desyncs the receiver's
+// parser mid-stream.  A desynced parser does not have to stay harmless either -
+// the following bytes get consumed as some other message's payload, and if they
+// happen to read as CFG-PRT (06 00) the module can come out of it on a DIFFERENT
+// BAUD, which is the "bytes arrive but the NMEA is garbage" symptom exactly.
+// saveMask 0xFFFF saves the standard categories (ioPort..rxmConf), so this still
+// does what the old comment claimed it did - put the power-save settings in flash.
+static void ubxSave() {
+  const uint8_t p[12] = { 0x00, 0x00, 0x00, 0x00,      // clearMask: nothing
+                          0xFF, 0xFF, 0x00, 0x00,      // saveMask:  ioPort..rxmConf
+                          0x00, 0x00, 0x00, 0x00 };    // loadMask:  nothing
+  ubxSend(0x06, 0x09, p, sizeof(p));
+}
+#endif
 
-// Present the receiver as a Stream so every existing GPS path - the NMEA parser
-// and `gps raw` - works against it completely unchanged.
-class SoftGpsRx : public Stream {
- public:
-  int  available() override {
-    return (int)((uint16_t)(suHead + sizeof(suRing) - suTail) % sizeof(suRing));
-  }
-  int  read() override {
-    if (!available()) return -1;
-    const uint8_t c = suRing[suTail];
-    suTail = (uint16_t)((suTail + 1) % sizeof(suRing));
-    return c;
-  }
-  int  peek() override { return available() ? suRing[suTail] : -1; }
-  void flush() override {}
-  size_t write(uint8_t) override { return 0; }
-};
-static SoftGpsRx softGps;
-static Stream  *gpsStream = nullptr;
+// Runtime kill switch, so a module that objects to being reconfigured can be left
+// alone without a rebuild (`gps psm off`).
+static bool gpsPsmOn = true;
+
+static void gpsApplyPsm() {
+#if GPS_UBX_PSM
+  if (!gpsPsmOn) { logLine("GPS: UBX power-save is OFF at runtime - `gps psm on` to re-enable"); return; }
+  logLine("GPS: UBX -> 1 Hz rate + power-save cyclic + save");
+  ubxRate1Hz();   delay(150);
+  ubxPsmCyclic(); delay(150);
+  ubxSave();      delay(150);
+  logLine("GPS: power save applied (module keeps it after a power cycle)");
+#else
+  logLine("GPS: UBX power-save disabled at build time (GPS_UBX_PSM 0)");
+#endif
+}
 
 static void gpsOn() {
   if (gpsStream) { logLine("GPS already on"); return; }
-  pinMode(GPS_RX, INPUT_PULLUP);                  // the module's TX into us
-  pinMode(GPS_TX, INPUT_PULLUP);                  // hold the module's RX idle high;
-                                                  // we never send, so never drive it
-  if (!suWake) suWake = xSemaphoreCreateBinary();
-  suHead = suTail = 0;
-  suBusy = false;
-  attachInterrupt(digitalPinToInterrupt(GPS_RX), suStartISR, FALLING);
-  // CORE 0, not core 1.  The Arduino loopTask owns core 1 at priority 1, and
-  // this task preempts it and busy-waits ~1 ms inside every byte - so on core 1
-  // a noisy GPS line lets it starve the main loop completely, which presents as
-  // "the board boots and then does nothing".  Core 0 is idle here because
-  // neither radio is running, so this is also where it gets the best timing.
-  xTaskCreatePinnedToCore(suTask, "softgps", 3072, nullptr, 2, nullptr, 0);
-  gpsStream = &softGps;
-  LOGF("GPS on a SOFTWARE uart now: listening on GPIO%d at %d baud "
-       "(no hardware UART taken, CT62 keeps UART2)", GPS_RX, GPS_BAUD);
+  // UART0, routed onto the GPS pins through the GPIO MATRIX.  A UART is not tied
+  // to its default pins, so the pins were never the problem here - the PERIPHERAL
+  // was, and UART0 is the one we can afford to hand over (its default 43/44 pins
+  // are the DEBUG2 header, so that console mirror goes silent and the console is
+  // the J1 USB port).
+  //
+  // Why this is worth the trade: a hardware UART samples at the true baud with
+  // real 16x oversampling, and it cannot be preempted half way through a bit. The
+  // bit-banged sampler was a busy-waiting task on core 0 - the same core as the
+  // radio and telemetry tasks - so between its own timing error and their
+  // preemption it never had a chance on a continuous 9600 NMEA stream.
+  Serial0.begin((uint32_t)gpsBaud, SERIAL_8N1, GPS_RX, GPS_TX);
+  gpsStream = &Serial0;
+  // Tell the module to be cheap: 1 Hz nav rate, cyclic power save, save-to-flash.
+  // Now that the TX is real, the config frames are exact - and anything the module
+  // sends while we are transmitting waits in the UART's own RX FIFO.
+  gpsApplyPsm();
+  LOGF("GPS on UART0: RX GPIO%d TX GPIO%d at %d baud (console is USB-only now)",
+       GPS_RX, GPS_TX, (int)gpsBaud);
 }
 static void gpsOff() {
   if (!gpsStream) { logLine("GPS already off"); return; }
-  detachInterrupt(digitalPinToInterrupt(GPS_RX));
+  Serial0.end();                                  // releases GPIO39/40
   gpsStream = nullptr;
-  suBusy = false;
   logLine("GPS receiver stopped");
 }
 
@@ -874,12 +1042,23 @@ static float meshRailGuard(bool &tripped) {
 // Kept short and ASCII (the CYD link reader is 256 B and splits on '|'):
 //   msh:boot,<stage>              off|launcher|mesh|link|config|ready|fail
 //   msh:info,<node>,<fw>,<n>      our node num (hex), firmware, nodedb count
-//   msh:node,<num>,<short>,<snr>,<hop>,<fav>     one line per node
+//   msh:node,<num>,<short>,<snr>,<hop>,<fav>,<long>,<bat>,<volt>   one node per line
 //   msh:end,<n>                   end of the node list
-struct MshNode { uint32_t num; char name[7]; float snr; uint8_t hop, fav; };
+// <long>, <bat> and <volt> are LAST so the line stays additive: a CYD that does not
+// know a field just reads the ones it expects.  <bat> = 0 means "not reported" (a
+// mains node, or one whose DeviceMetrics we never saw), so 0 is shown as "-".
+// <volt> is 0.00 when unknown.  The CYD shows <long> + <short> in the list and
+// keeps <num> for the detail screen only - hex ids are not for reading in a list.
+struct MshNode { uint32_t num; char name[7]; char lname[25]; float snr, volt;
+                 uint8_t hop, fav, bat; };
 static MshNode mshNodes[32];
 static int     mshNodeCount = 0;
 static char    mshFw[24]    = "";
+static bool    mshReady     = false;         // a PhoneAPI client session is live
+static bool    mshBtDone    = false;         // BT-off sent for THIS modem session
+static uint32_t mshNonce    = 1;             // echoed back in config_complete_id
+static uint32_t mshMyNum    = 0;             // our own node number
+static int      mshSentCount = -1;           // node count last pushed to the CYD
 
 static void mshBoot(const char *stage) {
   char b[40];
@@ -889,13 +1068,14 @@ static void mshBoot(const char *stage) {
 
 // the whole DB the CYD wants: info line, one node per line, then end
 static void mshFlushDb(uint32_t myNum, unsigned dbCount) {
-  char b[80];
+  char b[112];
   snprintf(b, sizeof(b), "msh:info,%08x,%s,%u", (unsigned)myNum, mshFw, dbCount);
   sendLine(b);
   for (int i = 0; i < mshNodeCount; i++) {
-    snprintf(b, sizeof(b), "msh:node,%08x,%.6s,%.1f,%u,%u",
+    snprintf(b, sizeof(b), "msh:node,%08x,%.6s,%.1f,%u,%u,%.24s,%u,%.2f",
              (unsigned)mshNodes[i].num, mshNodes[i].name,
-             mshNodes[i].snr, (unsigned)mshNodes[i].hop, (unsigned)mshNodes[i].fav);
+             mshNodes[i].snr, (unsigned)mshNodes[i].hop, (unsigned)mshNodes[i].fav,
+             mshNodes[i].lname, (unsigned)mshNodes[i].bat, mshNodes[i].volt);
     sendLine(b);
   }
   snprintf(b, sizeof(b), "msh:end,%d", mshNodeCount);
@@ -1006,10 +1186,19 @@ static void c3Proto(uint32_t windowMs, bool listen) {
   if (listen) {
     logLine("proto: LISTEN only - not sending the handshake");
   } else {
-    logLine("proto: -> ToRadio.want_config_id=1   (frame 94 C3 00 02 18 01)");
+    // A FRESH nonce each handshake: the device echoes it in config_complete_id,
+    // and a repeated nonce can leave a client looking already-configured.
+    // Built by hand (not with pvPut, which is defined further down): the nonce is
+    // kept < 128 so field 3 + value is exactly two bytes, as before.
+    uint32_t nonce = mshNonce;
+    mshNonce = (mshNonce >= 127) ? 1 : mshNonce + 1;
+    uint8_t fr[8]; int k = 0;
+    fr[k++] = 0x94; fr[k++] = 0xC3; fr[k++] = 0x00; fr[k++] = 0x02;
+    fr[k++] = 0x18;                             // ToRadio.want_config_id, varint
+    fr[k++] = (uint8_t)nonce;
+    LOGF("proto: -> ToRadio.want_config_id=%u", (unsigned)nonce);
     mshBoot("config");                             // CYD: reading config ...
-    const uint8_t hello[6] = {0x94, 0xC3, 0x00, 0x02, 0x18, 0x01};
-    Serial2.write(hello, sizeof(hello));
+    Serial2.write(fr, k);
     Serial2.flush();
   }
 
@@ -1073,10 +1262,33 @@ static void c3Proto(uint32_t windowMs, bool listen) {
                 uint32_t ut = pbVarint(buf, ue, j);
                 uint8_t  uw = ut & 7;
                 uint32_t uf = ut >> 3;
-                if (uw == 2 && uf == 3) pbString(buf, ue, j, n.name, sizeof(n.name));  // short_name
+                // Meshtastic User: 2 = long_name, 3 = short_name
+                if (uw == 2 && uf == 2)      pbString(buf, ue, j, n.lname, sizeof(n.lname));
+                else if (uw == 2 && uf == 3) pbString(buf, ue, j, n.name,  sizeof(n.name));
                 else if (!pbSkip(buf, ue, j, uw)) break;
               }
               i = ue;
+            } else if (wire == 2 && fn == 6) {              // device_metrics
+              // Meshtastic DeviceMetrics: 1 = battery_level (%), 2 = voltage (V,
+              // float).  Guarded on wire==2 AND a sane range, so a field 6 that
+              // means something else in another firmware build cannot be misread
+              // as telemetry - we simply get nothing instead of nonsense.
+              uint32_t L = pbVarint(buf, len, i);
+              int de = i + (int)L; if (de > len) break;
+              int j = i;
+              while (j < de) {
+                uint32_t dt = pbVarint(buf, de, j);
+                uint8_t  dw = dt & 7; uint32_t df = dt >> 3;
+                if      (dw == 0 && df == 1) { uint32_t v = pbVarint(buf, de, j); if (v <= 100) n.bat = (uint8_t)v; }
+                else if (dw == 5 && df == 2) {
+                  float f = 0;
+                  if (j + 4 <= de) memcpy(&f, buf + j, 4);
+                  if (f >= 2.0f && f <= 30.0f) n.volt = f;
+                  j += 4;
+                }
+                else if (!pbSkip(buf, de, j, dw)) break;
+              }
+              i = de;
             } else if (!pbSkip(buf, len, i, wire)) break;
           }
           mshNodeCount++;
@@ -1117,6 +1329,11 @@ static void c3Proto(uint32_t windowMs, bool listen) {
   // nodedb_count is a hint - fall back to the node_info frames we actually saw.
   mshFlushDb(myNum, ndbCount ? (unsigned)ndbCount : (unsigned)nNode);
   if (!listen) mshBoot(done ? "ready" : "link");
+  // A client session is live ONLY once the device said the config is complete -
+  // that is the flag that stops every later refresh from re-handshaking.
+  mshReady = done || gotMy;
+  if (gotMy) mshMyNum = myNum;
+  mshSentCount = mshNodeCount;
 }
 
 // --------------------------------------------------------------------------
@@ -1131,8 +1348,33 @@ static void c3Proto(uint32_t windowMs, bool listen) {
 static uint32_t c3MeshAt = 0;
 #define C3_MESH_MIN_MS 3000
 
+// defined with the messaging helpers further down
+static void c3Heartbeat();
+static void c3SendAdminBt(bool on);
+static int  mshPump(uint32_t windowMs);
+
 static void c3MeshRequest() {
   if (c3MeshAt && (uint32_t)(millis() - c3MeshAt) < C3_MESH_MIN_MS) return;   // too soon
+
+  // ALREADY a live client?  Then do NOT hand-shake again.  Meshtastic only dumps
+  // the config when the client's config version changes, so a second
+  // `want_config` produces no config_complete and the caller waits out its whole
+  // window - which is exactly the "stuck on opening the proto link ..." freeze.
+  // A refresh just drains what the radio is already pushing.
+  if (mshReady) {
+    c3MeshAt = millis();
+    c3Heartbeat();
+    mshPump(400);
+    char b[64];
+    snprintf(b, sizeof(b), "msh:info,%08x,%s,%d", (unsigned)mshMyNum, mshFw, mshNodeCount);
+    sendLine(b);
+    snprintf(b, sizeof(b), "msh:end,%d", mshNodeCount);
+    sendLine(b);
+    mshBoot("ready");
+    logLine("mesh: live client - drained the stream (no re-handshake needed)");
+    return;
+  }
+
   if (gpio_get_level((gpio_num_t)PIN_C3_EN) == 0) {          // held in reset: let it run
     digitalWrite(PIN_C3_BOOT, HIGH);                         // normal boot strap
     digitalWrite(PIN_C3_EN, HIGH);
@@ -1144,6 +1386,472 @@ static void c3MeshRequest() {
   c3MeshAt = millis();                                       // arm BEFORE the run
   c3Proto(4000, false);
 }
+
+// --------------------------------------------------------------------------
+// Meshtastic messaging over the proto link
+// --------------------------------------------------------------------------
+// Send:  ToRadio.packet = MeshPacket{ to, channel, decoded = Data{portnum = 1
+//        (TEXT_MESSAGE_APP), payload = text}, id, want_ack }.
+//        Every layer is length-delimited, so the innermost message is built
+//        first and its length is fed outward.
+// Recv:  FromRadio.packet -> MeshPacket -> Data.portnum 1 (TEXT_MESSAGE_APP)
+//        is forwarded to the CYD as `msg:<from>,<text>`; portnum 5 (ROUTING_APP)
+//        is a delivery ack, forwarded as `msgsent:<to>,<ok|err>`.
+static int pvPut(uint8_t *b, int i, uint32_t v) {
+  while (v >= 0x80) { b[i++] = (uint8_t)(v | 0x80); v >>= 7; }
+  b[i++] = (uint8_t)v;
+  return i;
+}
+
+// 0x94 0xC3 + big-endian length + payload - the StreamAPI framing (see c3ReadFrame)
+static void c3WriteFrame(const uint8_t *pl, int n) {
+  if (n <= 0 || n > 512) return;
+  uint8_t hdr[4] = { 0x94, 0xC3, (uint8_t)(n >> 8), (uint8_t)(n & 0xFF) };
+  Serial2.write(hdr, 4);
+  Serial2.write(pl, n);
+  Serial2.flush();
+}
+
+// ToRadio.heartbeat{} - keeps the PhoneAPI client slot alive
+static void c3Heartbeat() {
+  uint8_t b[4]; int i = 0;
+  i = pvPut(b, i, (7 << 3) | 2);        // field 7, length-delimited
+  i = pvPut(b, i, 0);                   // empty Heartbeat
+  c3WriteFrame(b, i);
+}
+
+// fixed32 (wire type 5) - 4 bytes little-endian.  MeshPacket.from/to/id are
+// declared fixed32 in mesh.proto, NOT uint32, so they must NOT be varints: the
+// device decodes with nanopb, which is strict about wire types and drops the
+// whole ToRadio.packet when they disagree.
+static int pvPutFixed32(uint8_t *b, int i, uint32_t v) {
+  b[i++] = (uint8_t)(v & 0xFF);
+  b[i++] = (uint8_t)((v >> 8) & 0xFF);
+  b[i++] = (uint8_t)((v >> 16) & 0xFF);
+  b[i++] = (uint8_t)((v >> 24) & 0xFF);
+  return i;
+}
+
+// a 30-bit rolling packet id (Meshtastic's own ids are 30-bit); no RNG dep
+static uint32_t mshPktId() {
+  static uint32_t s = 0;
+  if (!s) s = micros() ^ 0x5A5A1234u;
+  s = s * 1664525u + 1013904223u;
+  return s & 0x3FFFFFFFu;
+}
+
+static bool c3SendText(uint32_t to, const char *text) {
+  size_t tl = strlen(text);
+  if (tl > 180) tl = 180;
+  if (!tl) return false;
+
+  uint8_t data[200]; int d = 0;
+  d = pvPut(data, d, (1 << 3) | 0); d = pvPut(data, d, 1);            // Data.portnum = 1
+  d = pvPut(data, d, (2 << 3) | 2); d = pvPut(data, d, (uint32_t)tl); // Data.payload
+  memcpy(data + d, text, tl); d += (int)tl;
+
+  uint8_t pkt[260]; int p = 0;
+  // from/to/id are fixed32 (wire 5).  channel is uint32 (wire 0).  Getting the
+  // wire type wrong here is invisible locally but the device rejects the packet,
+  // so nothing ever goes out on the mesh.
+  p = pvPut(pkt, p, (2 << 3) | 5);  p = pvPutFixed32(pkt, p, to);     // MeshPacket.to   (fixed32)
+  p = pvPut(pkt, p, (3 << 3) | 0);  p = pvPut(pkt, p, 0);             // channel 0       (uint32)
+  p = pvPut(pkt, p, (4 << 3) | 2);  p = pvPut(pkt, p, (uint32_t)d);   // decoded = Data
+  memcpy(pkt + p, data, d); p += d;
+  p = pvPut(pkt, p, (6 << 3) | 5);  p = pvPutFixed32(pkt, p, mshPktId());  // id         (fixed32)
+  p = pvPut(pkt, p, (10 << 3) | 0); p = pvPut(pkt, p, 1);             // want_ack        (bool)
+
+  uint8_t pl[300]; int i = 0;
+  i = pvPut(pl, i, (1 << 3) | 2); i = pvPut(pl, i, (uint32_t)p);      // ToRadio.packet
+  memcpy(pl + i, pkt, p); i += p;
+  c3WriteFrame(pl, i);
+  return true;
+}
+
+// one FromRadio.packet -> `msg:` / `msgsent:` for the CYD.  Returns true if it
+// was a message we forwarded.
+// DeviceMetrics -> battery % / volts.  Shared by the NodeInfo path and by a
+// telemetry packet that carries device_metrics, and range-guarded for the same
+// reason: a wrong guess must yield nothing, never a plausible-looking number.
+static void mshDecDeviceMetrics(const uint8_t *p, int n, uint8_t &bat, float &volt) {
+  int i = 0;
+  while (i < n) {
+    uint32_t t = pbVarint(p, n, i);
+    uint8_t  w = t & 7; uint32_t f = t >> 3;
+    if      (w == 0 && f == 1) { uint32_t v = pbVarint(p, n, i); if (v <= 100) bat = (uint8_t)v; }
+    else if (w == 5 && f == 2) {
+      float x = 0;
+      if (i + 4 <= n) memcpy(&x, p + i, 4);
+      if (x >= 2.0f && x <= 30.0f) volt = x;
+      i += 4;
+    }
+    else if (!pbSkip(p, n, i, w)) break;
+  }
+}
+
+static bool c3DecodePacket(const uint8_t *buf, int len) {
+  int i = pbMsgStart(buf, len, 1);             // skip the outer field length
+  uint32_t from = 0, to = 0;
+  int      pn = -1, plen = 0;
+  uint8_t  pay[200]; pay[0] = 0;
+
+  while (i < len) {
+    uint32_t tag = pbVarint(buf, len, i);
+    uint8_t  w = tag & 7; uint32_t f = tag >> 3;
+    if (w == 0) {
+      uint32_t v = pbVarint(buf, len, i);
+      // (from/to are fixed32 - handled in the w == 5 branch below)
+      (void)v;
+    } else if (w == 5) {                       // fixed32: from / to / id / rx_snr
+      uint32_t v = 0;
+      if (i + 4 <= len)
+        v = (uint32_t)buf[i] | ((uint32_t)buf[i + 1] << 8) |
+            ((uint32_t)buf[i + 2] << 16) | ((uint32_t)buf[i + 3] << 24);
+      if (f == 1) from = v;                    // MeshPacket.from (fixed32)
+      if (f == 2) to   = v;                    // MeshPacket.to   (fixed32)
+      i += 4;
+    } else if (w == 2 && f == 4) {             // decoded = Data
+      uint32_t L = pbVarint(buf, len, i);
+      int e = i + (int)L; if (e > len) break;
+      while (i < e) {
+        uint32_t t2 = pbVarint(buf, e, i);
+        uint8_t  w2 = t2 & 7; uint32_t f2 = t2 >> 3;
+        if (w2 == 0 && f2 == 1) pn = (int)pbVarint(buf, e, i);        // portnum
+        else if (w2 == 2 && f2 == 2) {                                // payload
+          uint32_t PL = pbVarint(buf, e, i);
+          if (i + (int)PL <= e) {
+            plen = (PL < sizeof(pay) - 1) ? (int)PL : (int)sizeof(pay) - 1;
+            memcpy(pay, buf + i, plen);
+          }
+          pay[plen] = 0;
+          i += (int)PL;
+        } else if (!pbSkip(buf, e, i, w2)) { i = e; break; }
+      }
+      i = e;
+    } else if (!pbSkip(buf, len, i, w)) break;
+  }
+
+  char b[260];
+  if (pn == 1 && plen > 0) {                   // TEXT_MESSAGE_APP
+    pay[plen] = 0;
+    snprintf(b, sizeof(b), "msg:%08x,%s", (unsigned)from, (char *)pay);
+    sendLine(b);
+    return true;
+  }
+  if (pn == 5) {                               // ROUTING_APP = a delivery ack
+    int k = 0, err = 0;
+    while (k < plen) {                         // Routing.error_reason is field 3
+      uint32_t t = pbVarint(pay, plen, k);
+      uint8_t  w3 = t & 7; uint32_t f3 = t >> 3;
+      if (w3 == 0) { uint32_t v = pbVarint(pay, plen, k); if (f3 == 3) err = (int)v; }
+      else if (!pbSkip(pay, plen, k, w3)) break;
+    }
+    snprintf(b, sizeof(b), "msgsent:%08x,%s", (unsigned)to, err == 0 ? "ok" : "err");
+    sendLine(b);
+    return true;
+  }
+  if (pn == 67 && plen > 0) {                  // TELEMETRY_APP
+    // Telemetry{ time=1, device_metrics=2, environment_metrics=3, ... } - the
+    // sensors you actually want (temperature / humidity / pressure) ride in the
+    // EnvironmentMetrics submessage, which does NOT appear in NodeInfo at all;
+    // this packet is the only place they arrive.
+    int k = 0;
+    while (k < plen) {
+      uint32_t t = pbVarint(pay, plen, k);
+      uint8_t  w = t & 7; uint32_t f = t >> 3;
+      if (w == 2 && (f == 2 || f == 3)) {
+        uint32_t L = pbVarint(pay, plen, k);
+        int e = k + (int)L; if (e > plen) break;
+        if (f == 3) {                                     // EnvironmentMetrics
+          float tf = 0, hf = 0, pf = 0; bool any = false;
+          int j = k;
+          while (j < e) {
+            uint32_t t2 = pbVarint(pay, e, j);
+            uint8_t  w2 = t2 & 7; uint32_t f2 = t2 >> 3;
+            if (w2 == 5 && f2 >= 1 && f2 <= 3) {          // 1 temp C, 2 rh %, 3 hPa
+              float x = 0; if (j + 4 <= e) memcpy(&x, pay + j, 4); j += 4;
+              if (f2 == 1) { tf = x; any = true; }
+              if (f2 == 2) { hf = x; any = true; }
+              if (f2 == 3) { pf = x; any = true; }
+            } else if (!pbSkip(pay, e, j, w2)) break;
+          }
+          if (any) {
+            snprintf(b, sizeof(b), "msh:env,%08x,%.1f,%.0f,%.0f",
+                     (unsigned)from, tf, hf, pf);
+            sendLine(b);
+            return true;
+          }
+        } else {                                          // device_metrics
+          uint8_t bat = 0; float volt = 0;
+          mshDecDeviceMetrics(pay + k, (int)L, bat, volt);
+          if (bat || volt > 0.0f) {
+            for (int q = 0; q < mshNodeCount; q++)
+              if (mshNodes[q].num == from) {
+                if (bat)          mshNodes[q].bat  = bat;
+                if (volt > 0.0f)  mshNodes[q].volt = volt;
+                break;
+              }
+            snprintf(b, sizeof(b), "msh:tele,%08x,%u,%.2f",
+                     (unsigned)from, (unsigned)bat, volt);
+            sendLine(b);
+            return true;
+          }
+        }
+        k = e;
+      } else if (!pbSkip(pay, plen, k, w)) break;
+    }
+    return false;
+  }
+  return false;
+}
+
+// ==========================================================================
+// Continuous client pump - this is what makes RX and auto-refresh work
+// ==========================================================================
+// Once Meshtastic has streamed the config (config_complete) the PhoneAPI keeps
+// pushing to us for as long as we hold the client slot open: new `packet`s (mesh
+// messages) and `node_info` updates (nodes heard).  The old code only listened
+// during a 4 s handshake window, so a message arriving at any other moment was
+// never seen, and the node DB only changed when someone pressed refresh.
+
+// upsert one NodeInfo and push it straight to the CYD (no full re-flush, so the
+// CYD's list grows in place and its selection does not jump)
+static void mshUpsertNode(uint32_t num, const char *name, const char *lname,
+                          float snr, uint8_t hop, uint8_t fav,
+                          uint8_t bat, float volt) {
+  int idx = -1;
+  for (int i = 0; i < mshNodeCount; i++) if (mshNodes[i].num == num) { idx = i; break; }
+  if (idx < 0) { if (mshNodeCount >= 32) return; idx = mshNodeCount++; }
+  MshNode &n = mshNodes[idx];
+  n.num = num;
+  if (name  && *name)  { strncpy(n.name,  name,  sizeof(n.name)  - 1); n.name[sizeof(n.name) - 1] = 0; }
+  if (lname && *lname) { strncpy(n.lname, lname, sizeof(n.lname) - 1); n.lname[sizeof(n.lname) - 1] = 0; }
+  n.snr = snr; n.hop = hop; n.fav = fav;
+  // Only overwrite the metrics when this update actually carried them: a later
+  // node_info can arrive with the user block but no DeviceMetrics, and we do not
+  // want that to wipe a battery reading we already had.
+  if (bat)  n.bat  = bat;
+  if (volt > 0.0f) n.volt = volt;
+  char b[112];
+  snprintf(b, sizeof(b), "msh:node,%08x,%.6s,%.1f,%u,%u,%.24s,%u,%.2f",
+           (unsigned)n.num, n.name, n.snr, (unsigned)n.hop, (unsigned)n.fav,
+           n.lname, (unsigned)n.bat, n.volt);
+  sendLine(b);
+}
+
+// read frames for a short window, forwarding messages / nodes / our own id.
+// Returns how many frames were handled.
+static int mshPump(uint32_t windowMs) {
+  uint8_t buf[512];
+  int got = 0;
+  uint32_t end = millis() + windowMs;
+  while ((int32_t)(millis() - end) < 0) {
+    int len = c3ReadFrame(buf, sizeof(buf), 120);
+    if (len <= 0) continue;
+    got++;
+    uint8_t f = buf[0] >> 3;
+    if (f == 2) {                                  // packet -> a mesh message
+      c3DecodePacket(buf, len);
+    } else if (f == 4) {                           // node_info -> the node DB
+      char nm[8] = ""; char ln[25] = ""; uint32_t num = 0; float snr = 0;
+      uint8_t hop = 0, fav = 0, bat = 0; float volt = 0;
+      int i = pbMsgStart(buf, len, 1);
+      while (i < len) {
+        uint32_t tag = pbVarint(buf, len, i);
+        uint8_t  w = tag & 7; uint32_t fn = tag >> 3;
+        if      (w == 5 && fn == 4) { if (i + 4 <= len) memcpy(&snr, buf + i, 4); i += 4; }
+        else if (w == 0 && fn == 1)  num  = pbVarint(buf, len, i);
+        else if (w == 0 && fn == 9)  hop  = (uint8_t)pbVarint(buf, len, i);
+        else if (w == 0 && fn == 10) fav  = (uint8_t)(pbVarint(buf, len, i) ? 1 : 0);
+        else if (w == 2 && fn == 2) {              // user.short_name
+          uint32_t L = pbVarint(buf, len, i);
+          int ue = i + (int)L; if (ue > len) break;
+          int j = i;
+          while (j < ue) {
+            uint32_t ut = pbVarint(buf, ue, j);
+            uint8_t  uw = ut & 7; uint32_t uf = ut >> 3;
+            if (uw == 2 && uf == 2)      pbString(buf, ue, j, ln, sizeof(ln));   // long_name
+            else if (uw == 2 && uf == 3) pbString(buf, ue, j, nm, sizeof(nm));   // short_name
+            else if (!pbSkip(buf, ue, j, uw)) break;
+          }
+          i = ue;
+        } else if (w == 2 && fn == 6) {            // device_metrics -> battery/volts
+          uint32_t L = pbVarint(buf, len, i);
+          int de = i + (int)L; if (de > len) break;
+          int j = i;
+          while (j < de) {
+            uint32_t dt = pbVarint(buf, de, j);
+            uint8_t  dw = dt & 7; uint32_t df = dt >> 3;
+            if      (dw == 0 && df == 1) { uint32_t v = pbVarint(buf, de, j); if (v <= 100) bat = (uint8_t)v; }
+            else if (dw == 5 && df == 2) {
+              float f = 0;
+              if (j + 4 <= de) memcpy(&f, buf + j, 4);
+              if (f >= 2.0f && f <= 30.0f) volt = f;
+              j += 4;
+            }
+            else if (!pbSkip(buf, de, j, dw)) break;
+          }
+          i = de;
+        } else if (!pbSkip(buf, len, i, w)) break;
+      }
+      if (num) mshUpsertNode(num, nm, ln, snr, hop, fav, bat, volt);
+    } else if (f == 3) {                           // my_info -> our own number
+      int i = pbMsgStart(buf, len, 1);
+      while (i < len) {
+        uint32_t tag = pbVarint(buf, len, i);
+        uint8_t  w = tag & 7; uint32_t fn = tag >> 3;
+        if (w == 0) { uint32_t v = pbVarint(buf, len, i); if (fn == 1) mshMyNum = v; }
+        else if (!pbSkip(buf, len, i, w)) break;
+      }
+    } else if (f == 7) {                           // config_complete_id
+      if (!mshReady) {
+        mshReady = true;
+        // The modem has just finished coming up, so put ITS Bluetooth away by
+        // default - BLE advertising is one of the biggest draws on the CCT62 and
+        // this board has no use for it.  Sent once per modem session, and only
+        // after the client is configured so the admin message is accepted; the
+        // radio persists it to flash, so it stays off across modem reboots.
+        if (mshMyNum && !mshBtDone) {
+          c3SendAdminBt(false);
+          mshBtDone = true;
+          logLine("msh: modem up - Bluetooth disabled by default (admin set_config)");
+        }
+      }
+    }
+  }
+  if (got && mshNodeCount != mshSentCount) {       // keep the CYD's count honest
+    mshSentCount = mshNodeCount;
+    char b[24];
+    snprintf(b, sizeof(b), "msh:end,%d", mshNodeCount);
+    sendLine(b);
+  }
+  return got;
+}
+
+// heartbeat + read the FromRadio stream for a window, forwarding any packets
+static int c3PollMsgs(uint32_t windowMs) {
+  c3Heartbeat();
+  uint8_t buf[512];
+  int got = 0;
+  uint32_t end = millis() + windowMs;
+  while ((int32_t)(millis() - end) < 0) {
+    int len = c3ReadFrame(buf, sizeof(buf), 250);
+    if (len <= 0) continue;
+    if ((buf[0] >> 3) == 2 && c3DecodePacket(buf, len)) got++;
+  }
+  return got;
+}
+
+// open a client session if we do not have one (the PhoneAPI only accepts
+// ToRadio.packet once a client has completed want_config)
+static void mshEnsureSession() {
+  if (mshReady) return;
+  logLine("msh: opening a client session (want_config) ...");
+  c3Proto(4000, false);
+}
+
+// CYD:  msgsend:<hexnum>,<text>
+static void cmdMsgSend(const char *a) {
+  if (!a || !*a) { logLine("usage: msgsend:<hexnum>,<text>"); return; }
+  const char *c = strchr(a, ',');
+  if (!c) { logLine("usage: msgsend:<hexnum>,<text>"); return; }
+  uint32_t to = (uint32_t)strtoul(a, NULL, 16);
+  mshEnsureSession();
+  if (c3SendText(to, c + 1)) {
+    LOGF("msh: -> text to %08x (%u chars)", (unsigned)to, (unsigned)strlen(c + 1));
+    c3PollMsgs(800);                           // give the ack a chance to land
+  } else {
+    logLine("msh: refused - empty text");
+  }
+}
+
+// CYD:  mshpoll  (read anything queued for us)
+static void cmdMsgPoll() {
+  mshEnsureSession();
+  int n = mshPump(800);
+  LOGF("msh: poll done - %d frame(s)", n);
+}
+
+// ---- Meshtastic Bluetooth on/off via an ADMIN message ----------------------
+// Layout verified against firmware 2.7.26's protobufs:
+//   PortNum.ADMIN_APP = 6
+//   AdminMessage.set_config = 34      (a Config)
+//   Config.bluetooth        = 7       (a BluetoothConfig)
+//   BluetoothConfig.enabled = 1       (bool)
+// It goes out as a MeshPacket addressed to OUR OWN node, so the radio handles it
+// locally (same thing the phone app does when you flip the switch).
+static void c3SendAdminBt(bool on) {
+  uint8_t bt[4]; int b = 0;
+  b = pvPut(bt, b, (1 << 3) | 0); b = pvPut(bt, b, on ? 1 : 0);        // enabled (bool)
+  uint8_t cfg[16]; int c = 0;
+  c = pvPut(cfg, c, (7 << 3) | 2); c = pvPut(cfg, c, (uint32_t)b);     // Config.bluetooth
+  memcpy(cfg + c, bt, b); c += b;
+  uint8_t adm[24]; int a = 0;
+  a = pvPut(adm, a, (34 << 3) | 2); a = pvPut(adm, a, (uint32_t)c);    // set_config
+  memcpy(adm + a, cfg, c); a += c;
+  uint8_t data[40]; int d = 0;
+  d = pvPut(data, d, (1 << 3) | 0); d = pvPut(data, d, 6);             // Data.portnum
+  d = pvPut(data, d, (2 << 3) | 2); d = pvPut(data, d, (uint32_t)a);   // Data.payload
+  memcpy(data + d, adm, a); d += a;
+
+  uint8_t pkt[80]; int p = 0;
+  p = pvPut(pkt, p, (2 << 3) | 5);  p = pvPutFixed32(pkt, p, mshMyNum);  // to = ourselves
+  p = pvPut(pkt, p, (3 << 3) | 0);  p = pvPut(pkt, p, 0);                // channel 0
+  p = pvPut(pkt, p, (4 << 3) | 2);  p = pvPut(pkt, p, (uint32_t)d);      // decoded
+  memcpy(pkt + p, data, d); p += d;
+  p = pvPut(pkt, p, (6 << 3) | 5);  p = pvPutFixed32(pkt, p, mshPktId()); // id
+  p = pvPut(pkt, p, (10 << 3) | 0); p = pvPut(pkt, p, 1);                 // want_ack
+
+  uint8_t pl[100]; int i = 0;
+  i = pvPut(pl, i, (1 << 3) | 2); i = pvPut(pl, i, (uint32_t)p);          // ToRadio.packet
+  memcpy(pl + i, pkt, p); i += p;
+  c3WriteFrame(pl, i);
+}
+
+static void cmdMshBt(const char *arg) {
+  bool on = (arg && (!strcmp(arg, "on") || !strcmp(arg, "1")));
+  mshEnsureSession();
+  if (!mshMyNum) { logLine("mshbt: no node number yet - start Meshtastic first"); return; }
+  c3SendAdminBt(on);
+  LOGF("mshbt: set_config bluetooth.enabled=%d -> node %08x", on ? 1 : 0, (unsigned)mshMyNum);
+  c3PollMsgs(900);                     // let the result / ack come back
+  logLine("mshbt: sent - Meshtastic applies it and may restart the radio");
+}
+
+// `mshdbg [secs]` - print EVERY FromRadio frame the radio sends us for the
+// window, not just the ones we forward.  This is the tool for "send/receive does
+// not work": it shows whether the radio is streaming to us at all, and what it
+// is streaming.
+static void cmdMshDbg(const char *a) {
+  uint32_t secs = (a && *a) ? (uint32_t)atoi(a) : 5;
+  if (secs < 1)  secs = 1;
+  if (secs > 30) secs = 30;
+  mshEnsureSession();
+  c3Heartbeat();
+  LOGF("mshdbg: every FromRadio frame for %us ...", (unsigned)secs);
+  uint8_t buf[512];
+  int n = 0, msgs = 0;
+  uint32_t end = millis() + secs * 1000;
+  while ((int32_t)(millis() - end) < 0) {
+    int len = c3ReadFrame(buf, sizeof(buf), 250);
+    if (len <= 0) continue;
+    n++;
+    uint8_t f = buf[0] >> 3;
+    LOGF("  frame[%d] field=%-16s len=%d", n, c3ProtoName(f), len);
+    if (f == 2 && c3DecodePacket(buf, len)) msgs++;
+  }
+  LOGF("mshdbg: %d frame(s), %d message(s) forwarded", n, msgs);
+  if (!n) {
+    logLine("mshdbg: NOTHING came back - the radio is not streaming to us.");
+    logLine("        check `ct62 mon on` for the radio's own view, and that a");
+    logLine("        client session opened (the log above should say so).");
+  }
+}
+
+// The radio work runs on ITS OWN CORE - see msh_task.h.  cmdC3() is defined
+// further down, so forward-declare it for the task.
+static void cmdC3(const char *arg);
+#include "msh_task.h"
 
 static void cmdC3(const char *arg) {
   if (!*arg || !strcmp(arg, "status")) c3Status();
@@ -1496,7 +2204,7 @@ static void reportLastCrash() {
     }
   }
 
-  LOGF("!! IO board %s, core %s, crash x%u", word, core, (unsigned)crashCount);
+  LOGF("!! IO Guru Meditation!  %s, core %s, crash x%u", word, core, (unsigned)crashCount);
   if (why[0]) LOGF("!!    %s", why);
   LOGF("!!    (the register dump + backtrace is above on this console)");
 
@@ -1570,10 +2278,14 @@ static void cmdHelp() {
   logLine("  enc                 encoder position + switch states");
   logLine("  encmon              watch the encoder pins for 5 s (hardware vs firmware)");
   logLine("  gps [on|off|raw]    fix state / hand UART2 to the GPS / dump its raw NMEA");
+  logLine("  gps raw hex         the same dump as hex - shows a baud vs a dropped byte");
+  logLine("  gps baud <rate>     set the software-uart baud (4800..115200) - no rebuild");
+  logLine("  gps psm [on|off]    re-send / disable the u-blox power-save config");
   logLine("  cpu [mhz]           show or set the core clock (40 MHz by default)");
   logLine("  radio               report both radios; stops BT if it is running");
   logLine("  led1|led2 on|off|pulse[:n]");
-  logLine("  buzz [ms]           buzzer test (default 150 ms)");
+  logLine("  buzz [ms] [freq]    buzzer test - passive part, LEDC square wave");
+  logLine("                      (the buttons tick @ 4096 Hz on each press)");
   logLine("  ct62 status         C3 link counters + EN / BOOT state");
   logLine("  ct62 ping [n]       comms test to the C3, prints each round-trip");
   logLine("  ct62 id             ask the C3 to identify itself");
@@ -1756,32 +2468,44 @@ static void cmdEncMon() {
 }
 
 // gps            report the state of things
-// gps on         hand UART2 to the GPS   (9600, RX 40 / TX 39)
+// gps on         hand UART2 to the GPS   (gpsBaud, RX 40 / TX 39)
+// gps baud N     set that baud at runtime (4800..115200) - no rebuild
 // gps off        hand UART2 back to the CT62 (115200, RX 16 / TX 15)
 // gps raw        dump whatever the GPS UART is producing, for 5 s
-static void cmdGpsRaw() {
+static void cmdGpsRaw(bool hex) {
   if (!gpsStream) { logLine("the GPS does not own UART2 - run `gps on` first"); return; }
-  logLine("dumping the GPS UART raw for 5 s - you want $..GGA / $..RMC lines");
-  uint32_t bytes = 0, lines = 0, dollars = 0, printed = 0;
+  if (hex) logLine("hex dump of the GPS UART for 5 s - a clean stream shows 24 47 ('$G')");
+  else     logLine("dumping the GPS UART raw for 5 s - you want $..GGA / $..RMC lines");
+  uint32_t bytes = 0, lines = 0, dollars = 0, printed = 0, dumped = 0;
   char line[128]; size_t n = 0;
+  char hx[96]; int hn = 0; hx[0] = 0;
   const uint32_t t0 = millis();
   while (millis() - t0 < 5000) {
     while (gpsStream->available() > 0) {
-      const char c = (char)gpsStream->read();
+      const uint8_t c = (uint8_t)gpsStream->read();
       bytes++;
       if (c == '$') dollars++;
-      if (c == '\n' || c == '\r') {
+      if (hex) {
+        // 24 columns a line.  This is what tells the two failure modes apart:
+        //   BAUD mismatch  -> 24 47 ('$G') never appears anywhere in the dump
+        //   DROPPED bytes  -> the letters are right but 24 47 is missing in places
+        // ...and a fix for the drop bug shows 24 47 50 47 47 41 ("$GPGGA") intact.
+        hn += snprintf(hx + hn, sizeof(hx) - (size_t)hn, "%02X ", c);
+        dumped++;
+        if ((dumped % 24) == 0 || hn > (int)sizeof(hx) - 4) { LOGF("  %s", hx); hx[0] = 0; hn = 0; }
+      } else if (c == '\n' || c == '\r') {
         if (n) { line[n] = 0; if (printed < 12) { LOGF("  |%s", line); printed++; } n = 0; lines++; }
       } else if (n < sizeof(line) - 1) {
-        line[n++] = c;
+        line[n++] = (char)c;
       } else {
         n = 0;
       }
     }
     delay(1);
   }
+  if (hex && hn) LOGF("  %s", hx);
   LOGF("%lu bytes / %lu lines / %lu '$' in 5 s at %d baud",
-       (unsigned long)bytes, (unsigned long)lines, (unsigned long)dollars, GPS_BAUD);
+       (unsigned long)bytes, (unsigned long)lines, (unsigned long)dollars, (int)gpsBaud);
   if (!bytes) {
     logLine("VERDICT: nothing at all on GPIO40. The module is not on this header, or the 5V");
     logLine("  rail is off / just power-cycled it (DCIR toggles that rail - see the note at");
@@ -1789,7 +2513,7 @@ static void cmdGpsRaw() {
     logLine("  near 3.3V and twitch as NMEA arrives.");
   } else if (!dollars) {
     logLine("VERDICT: bytes arriving but no '$' - almost certainly the wrong BAUD.");
-    logLine("  Try 38400 or 115200 by editing GPS_BAUD.");
+    logLine("  Find it live - no rebuild:  gps baud 38400   (or 4800/19200/57600/115200)");
   } else {
     logLine("VERDICT: real NMEA is arriving. If `gps` still says no fix, the module simply");
     logLine("  has no lock yet - that needs sky and 30 s+ after a cold start.");
@@ -1798,12 +2522,30 @@ static void cmdGpsRaw() {
 static void cmdGps(const char *arg) {
   if      (!strcmp(arg, "on"))  { gpsOn(); }
   else if (!strcmp(arg, "off")) { gpsOff(); }
-  else if (!strcmp(arg, "raw")) { cmdGpsRaw(); return; }
+  else if (!strcmp(arg, "psm")) { gpsApplyPsm(); return; }   // re-send the UBX power-save config
+  else if (!strcmp(arg, "psm off")) { gpsPsmOn = false; logLine("GPS: UBX power-save OFF - the module keeps whatever it has"); return; }
+  else if (!strcmp(arg, "psm on"))  { gpsPsmOn = true; gpsApplyPsm(); return; }
+  else if (!strcmp(arg, "raw")) { cmdGpsRaw(false); return; }
+  else if (!strcmp(arg, "raw hex")) { cmdGpsRaw(true); return; }
+  else if (!strncmp(arg, "baud", 4)) {
+    const char *v = arg + 4;
+    while (*v == ' ') v++;
+    const long b = atol(v);
+    if (b >= 1200 && b <= 115200) {
+      gpsBaud = (uint32_t)b;
+      if (gpsStream) Serial0.updateBaudRate(gpsBaud);   // live, on a real UART
+      LOGF("GPS: baud -> %ld - applied live, so just run `gps raw`.", b);
+    } else {
+      LOGF("GPS: baud is %lu - usage: gps baud 4800|9600|19200|38400|57600|115200",
+           (unsigned long)gpsBaud);
+    }
+    return;
+  }
 
   if (gpsStream) {
     if (fixSent) LOGF("GPS %s   (updated %.1f s ago)", lastGps, (millis() - lastFixMs) / 1000.0f);
     else LOGF("GPS: no fix yet - software uart on GPIO%d at %d baud (try `gps raw`)",
-              GPS_RX, GPS_BAUD);
+              GPS_RX, (int)gpsBaud);
   } else {
     logLine("GPS: receiver off - `gps on` starts the software uart (takes no UART)");
   }
@@ -1825,12 +2567,20 @@ static void cmdLed(int idx, const char *arg) {
   } else logLine("usage: led1|led2 on|off|pulse[:n]");
 }
 
+// ---- buzzer ---------------------------------------------------------------
+// buzzStart / buzzStop / buzzTick / buzzTone live up beside the button pollers.
 static void cmdBuzz(const char *arg) {
-  int ms = (arg && *arg) ? atoi(arg) : 150;
+  // buzz [ms] [freq] - both optional, e.g. "buzz 200 4000".
+  int ms = 150, freq = BUZZ_FREQ;
+  if (arg && *arg) {
+    ms = atoi(arg);
+    const char *sp = strchr(arg, ' ');
+    if (sp && sp[1]) freq = atoi(sp + 1);
+  }
   if (ms < 10)   ms = 10;
   if (ms > 2000) ms = 2000;
-  LOGF("buzzer %d ms", ms);
-  digitalWrite(PIN_BUZZ, HIGH); delay(ms); digitalWrite(PIN_BUZZ, LOW);
+  LOGF("buzzer %d ms @ %d Hz", ms, freq);
+  buzzTone((uint16_t)freq, (uint32_t)ms);
 }
 static void runCmd(char *line, bool quiet) {
   char *sep = strpbrk(line, ": ");
@@ -1846,6 +2596,7 @@ static void runCmd(char *line, bool quiet) {
   else if (!strcmp(line, "pwr"))     cmdPwr(arg);
   else if (!strcmp(line, "dcir"))    measureDcir();
   else if (!strcmp(line, "ina"))     cmdIna();
+  else if (!strcmp(line, "inasweep")) cmdInaSweep();
   else if (!strcmp(line, "i2c"))     cmdI2c();
   else if (!strcmp(line, "enc"))     cmdEnc(arg);
   else if (!strcmp(line, "encmon"))  cmdEncMon();
@@ -1855,8 +2606,32 @@ static void runCmd(char *line, bool quiet) {
   else if (!strcmp(line, "led1"))    cmdLed(0, arg);
   else if (!strcmp(line, "led2"))    cmdLed(1, arg);
   else if (!strcmp(line, "buzz"))    cmdBuzz(arg);
-  else if (!strcmp(line, "ct62"))    cmdC3(arg);
-  else if (!strcmp(line, "msh"))     c3MeshRequest();   // CYD: start/refresh the Mesh tab
+  else if (!strcmp(line, "ct62")) {
+    // `ct62 mesh` walks the launcher and pulls the config - seconds of blocking
+    // I/O - so it goes to the core-0 radio task like everything else.
+    if      (!strcmp(arg, "mesh"))      mshPost(MSH_JOB_C3, "mesh");
+    // `ct62 send <hexnode> <text>` - a direct TX test that needs no CYD at all.
+    // Broadcast is 0xffffffff (Meshtastic's NODENUM_BROADCAST).
+    else if (!strncmp(arg, "send ", 5)) {
+      const char *a  = arg + 5;
+      uint32_t    to = (uint32_t)strtoul(a, NULL, 16);
+      const char *sp = strchr(a, ' ');
+      if (!sp || !sp[1]) logLine("usage: ct62 send <hexnode|ffffffff> <text>");
+      else               mshPostSend(to, sp + 1);
+    }
+    else                      cmdC3(arg);
+  }
+  // The radio work is POSTED to the core-0 Meshtastic task, never run here: the
+  // loop must stay responsive to the encoder and console while the C3 link is busy.
+  else if (!strcmp(line, "msh"))     mshPost(MSH_JOB_MESH, nullptr);
+  else if (!strcmp(line, "mshpoll")) mshPost(MSH_JOB_POLL, nullptr);
+  else if (!strcmp(line, "mshdbg"))  mshPostDbg(arg[0] ? (uint32_t)atoi(arg) : 5);
+  else if (!strcmp(line, "mshbt"))   mshPost(MSH_JOB_BT, (arg[0] == 'o' && arg[1] == 'n') ? "on" : "off");
+  else if (!strcmp(line, "msgsend")) {
+    const char *c = strchr(arg, ',');
+    if (!c) logLine("usage: msgsend:<hexnum>,<text>");
+    else    mshPostSend((uint32_t)strtoul(arg, NULL, 16), c + 1);
+  }
   else if (!strcmp(line, "alert"))   cydAlert(arg[0] ? arg : "TEST alert - IO board", 2);
   else if (!strcmp(line, "CYD") || !strcmp(line, "hb")) { /* link chatter */ }
   else if (!quiet) LOGF("?  unknown '%s' - try 'help'", line);
@@ -1872,10 +2647,9 @@ static void pumpOne(Stream &s, char *buf, size_t &len, bool viaLink) {
   }
 }
 static void pollConsole() {
-  static char   usb[128], dbg[128], lnk[128];
-  static size_t usbLen = 0, dbgLen = 0, lnkLen = 0;
+  static char   usb[128], lnk[128];
+  static size_t usbLen = 0, lnkLen = 0;
   pumpOne(Serial,  usb, usbLen, false);        // J1 USB
-  pumpOne(Serial0, dbg, dbgLen, false);        // DEBUG2 header
   if (Serial1.available()) lastLinkRxMs = millis();
   pumpOne(Serial1, lnk, lnkLen, true);         // CYD (quiet about unknowns)
 }
@@ -1927,7 +2701,6 @@ void setup() {
   pinMode(PIN_C3_EN,   OUTPUT); digitalWrite(PIN_C3_EN, LOW);    // held in reset
   pinMode(PIN_C3_BOOT, OUTPUT); digitalWrite(PIN_C3_BOOT, HIGH); // normal boot
 
-  Serial0.begin(115200);                        // DEBUG2 header (UART0)
   Serial.begin(115200);                         // J1 USB verbose console
   // CRITICAL on an S3 with a USB console.  HWCDC::write() waits inside
   // xRingbufferSend() for tx_timeout_ms - 100 ms BY DEFAULT - for EVERY byte,
@@ -1970,12 +2743,26 @@ void setup() {
   pinMode(PIN_LED1,     OUTPUT); digitalWrite(PIN_LED1, LOW);
   pinMode(PIN_LED2,     OUTPUT); digitalWrite(PIN_LED2, LOW);
   pinMode(PIN_LED_STAT, OUTPUT); digitalWrite(PIN_LED_STAT, LOW);
-  pinMode(PIN_BUZZ,     OUTPUT); digitalWrite(PIN_BUZZ, LOW);
+  // Buzzer: LEDC square wave, silent (duty 0) until buzzTone() asks for a note.
+  // A passive part, so pinMode+digitalWrite would only ever click it once.
+  if (!ledcAttach(PIN_BUZZ, BUZZ_FREQ, 8)) logLine("[buzz] ledcAttach failed");
+  ledcWrite(PIN_BUZZ, 0);
 
   // the CYD link and the CT62 app link are both hardware UARTs and always up.
   // The GPS is a bit-banged receiver on GPS_RX and takes no UART at all, so it
   // can never conflict with the CT62.
+  // the IO board has no use for Bluetooth - never let the controller start.
+  // (Nothing calls it, so this is belt-and-braces; `radio` reports the state.)
+  btStop();
   Serial1.begin(INPUT_LINK_BAUD, SERIAL_8N1, LINK_RX, LINK_TX);
+  linkMux = xSemaphoreCreateMutex();      // Serial1 is written from two cores now
+  mshTaskBegin();                         // the radio work lives on core 0 (msh_task.h)
+  // 4 KB, not the 256-byte default: the C3 answers `want_config` with a BURST of
+  // a few KB (my_info + node_info xN + config + moduleConfig + channel + metadata
+  // + config_complete).  With the reader on a core that the GPS sampler shares,
+  // a 256-byte FIFO overruns and the TAIL - which is config_complete - is lost,
+  // leaving the CYD stuck on "opening the proto link ...".
+  Serial2.setRxBufferSize(4096);
   Serial2.begin(C3_BAUD, SERIAL_8N1, C3_RX, C3_TX);   // -> U1 HT-CT62
 
   // The CYD link is up now, so tell it if the LAST boot ended in a crash.
@@ -1994,8 +2781,10 @@ void setup() {
 
   encPrev = (uint8_t)((gpio_get_level((gpio_num_t)PIN_ENC_A) << 1) |
                        gpio_get_level((gpio_num_t)PIN_ENC_B));
-  attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), encoderISR, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), encoderISR, CHANGE);
+  // NO interrupt here.  The encoder is POLLED from loop() - see pollEncoder().
+  // A CHANGE interrupt on a bouncing mechanical encoder was landing on core 0's
+  // IDLE stack and tripping its canary ("MMU entry fault" / "Stack canary
+  // watchpoint triggered (IDLE0)") whenever the radio was mid-transfer.
 
   btnRawPrev = btnStable = (gpio_get_level((gpio_num_t)PIN_ENC_SW) != 0);
   sw2RawPrev = sw2Stable = (gpio_get_level((gpio_num_t)PIN_SW2) != 0);
@@ -2017,13 +2806,16 @@ void loop() {
   // blocks, the D4 heartbeat must still be running, so "is the firmware alive?"
   // stays answerable even when the console is the thing that is stuck.
   pollAliveLed();
+  pollEncoder();                               // polled quadrature decode (no ISR)
   flushEncoder();
   pollEncoderButton();
   pollSw2();
+  buzzTick();                                  // end any button-tick beep
   pollCharger();
   pollBattery();
   pollGps();
-  c3Pump();
+  // Never touch the C3 UART while the core-0 Meshtastic task owns it.
+  if (!mshBusy) c3Pump();
   pollConsole();
   pollDcir();
   pollVerbose();

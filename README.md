@@ -613,7 +613,8 @@ every line sent to the CYD. `verbose off` silences it. `help` lists everything:
 | `enc` | encoder position + switch levels |
 | `gps` | last GPS fix |
 | `led1` / `led2 on\|off\|pulse[:n]` | the LED connectors |
-| `buzz [ms]` | buzzer test (default 150 ms) |
+| `buzz [ms] [freq]` | buzzer test — passive part, LEDC square wave (default 150 ms @ 2731 Hz) |
+| (buttons) | every press of the encoder switch or SW2 ticks the buzzer @ 4096 Hz, 28 ms |
 | `ct62 ...` | talk to the HT-CT62's ESP32-C3 — see below |
 
 The verb is separated by the first `:` or space, so `pwr off`, `pwr:off` and the
@@ -738,12 +739,152 @@ request also **releases the C3 if it is held in reset**, and is rate-limited to
 one handshake every 3 s — so hammering the button can't flood the link (that
 used to crash the S3). **Hold** returns to the Menu.
 
-**The S3 only has three UARTs** — UART0 (`DEBUG2` console), UART1 (the CYD link)
-and UART2 — and this board wants four serial ports. The CT62 therefore takes
-**UART2 and the GPS is off** (`GCSIO_GPS 0`): the GPS was only ever an inference
-from the "UART2" 5 V header, whereas the CT62 is fitted. Flipping `GCSIO_GPS`
-to 1 trips a build `#error` until you free a UART — the cheapest route is moving
-the CYD link to UART0, which costs the `DEBUG2` console (USB logging survives).
+### Messaging
+
+The tab is a small pager. From the node list, **click a node** to open its
+detail page — node number, SNR, hops and favourite flag — with four actions:
+
+| action | what it does |
+|---|---|
+| `Send message` | opens the on-screen keyboard (same one the Wi-Fi password uses) and sends a **TEXT_MESSAGE_APP** to that node |
+| `Messages` | that node's thread, newest at the bottom; `>` = sent, `<` = received |
+| `Refresh radio` | re-reads the node DB and polls for queued messages |
+| `Back` | back to the node list |
+
+Inbound messages appear on the list as an unread counter (`+2`) next to the
+node and a total in the `NODES` strip. Opening a thread clears that node's
+count. Up to 24 messages are kept in RAM, newest first.
+
+Wire path (the CYD still never touches the radio):
+
+```
+CYD  --msgsend:<hex>,<text>-->  S3  --ToRadio.packet-->  CT62
+CYD  <--msg:<hex>,<text>-------  S3  <--FromRadio.packet--  CT62
+CYD  <--msgsent:<hex>,ok|err---  S3  <--Routing (ack)-----
+```
+
+The S3 builds `MeshPacket{ to, channel, decoded = Data{ portnum = 1, payload },
+id, want_ack }` by hand (the same protobuf walkers used for the handshake, just
+writing instead of reading) and reads `FromRadio.packet` back, forwarding
+text messages as `msg:` and delivery acks (portnum 5, `Routing.error_reason`)
+as `msgsent:`. It opens a PhoneAPI client session first if it does not have
+one, since the radio only accepts `ToRadio.packet` once a client has completed
+`want_config`. A heartbeat keeps that session alive while polling.
+
+### The IO board's button, and why the encoder is polled
+
+The IO board's physical button (SW2) is **context-sensitive**:
+
+| where you are | what the button does |
+|---|---|
+| a keyboard is open (Wi-Fi password, param search, mesh compose) | **CAPS LOCK** |
+| the Meshtastic tab (list / node detail / thread) | **refresh the radio** (`msh` + `mshpoll`) |
+| anywhere else | **back** |
+
+The encoder is **polled, not interrupt-driven**. It used to be a `CHANGE`
+interrupt, and that was the cause of the `MMU entry fault` /
+`Stack canary watchpoint triggered (IDLE0)` crashes: a mechanical encoder
+bounces, so turning it produced bursts of interrupts, and an interrupt landing
+while core 0 sat in its IDLE task ran on IDLE0's small stack. The main loop now
+free-runs at kHz (see below), so polling decodes a hand-turned encoder easily.
+
+### The radio work runs on core 0
+
+`c3Proto` / the `ct62 mesh` boot walk / message send+receive block for **seconds**
+and spin on the C3 UART. That used to run inside the Arduino `loopTask`, so every
+encoder detent, console byte and status tick queued behind it. It now runs in a
+dedicated task on **core 0** (`src/gcsio-fw/msh_task.h`) — the loop only *posts* a
+job and moves on, and while the task is busy the loop keeps off the C3 UART
+altogether. `Serial1` goes out from two cores now, so `sendLine()` takes a mutex.
+
+Outbound messages are shown immediately (optimistic local copy) and the
+`msgsent:` ack updates the record.
+
+**Leaving and re-entering the tab does not restart the radio** — if it is
+already up you land straight back on the node list (and a poll is sent to pick
+up anything that arrived while you were away). The **last row of the node list
+is `-- Shut down radio --`**: select it with the encoder (or tap it) to stop
+Meshtastic and hold the C3 in reset, which is what brings the `Start
+Meshtastic?` prompt back.
+
+**The keyboard has a CAPS key.** The old layout spelled out a second set of rows
+in capitals, making it seven rows tall; a CAPS lock replaces that, so there are
+five rows (fewer, taller keys) plus a symbol row, and the function row is
+`DEL · SPC · CAPS · ESC · OK`. CAPS lights orange while it is locked and only
+affects letters. It resets each time the keyboard opens.
+
+**Source layout:** the whole tab (node list, boot console, splash, detail,
+thread) lives in **`src/mesh_ui.cpp`** — declared in `src/mesh_ui.h` — so
+`main.cpp` stops growing. Geometry, the theme palette and the `Screen` enum are
+shared through **`src/cyd_ui.h`**; `main.cpp` lends the module a few services
+(`uiGoScreen`, `uiDrawStatus`, `uiSendLink`, `uiCurrentScreen`, `uiComposeOpen`)
+and otherwise only dispatches.
+
+**The S3 only has three UARTs** — UART0, UART1 (the CYD link) and UART2 (the
+CT62) — and this board wants four serial ports, so exactly one has to be software,
+and *which* one matters:
+
+| port | baud | if it drops a byte | verdict |
+|---|---|---|---|
+| CT62 app link | 115200 | mid-frame, no framing slack | must be hardware |
+| CYD link | 115200 | UI-critical, bidirectional | must be hardware |
+| console | 115200 | human-paced, cosmetic | *could* be software |
+| GPS | 9600 | **continuous stream, no slack** | must be hardware |
+
+The GPS had been given the software UART, which is the worst possible choice for
+it — a continuous 9600 stream with zero framing tolerance, sampled by a
+busy-waiting task on **core 0**, the same core as the radio and telemetry tasks.
+It showed: the output came back as line-shaped garbage.
+
+**UART0 now drives the GPS** (`gpsOn()`), routed onto `GPIO40` RX / `GPIO39` TX
+through the **GPIO matrix**. A UART is not tied to its default pins, so the pins
+were never the constraint — the *peripheral* was. That costs the `DEBUG2` header
+(`GPIO43/44`), which is now silent; the console is the J1 USB port. `gps on` /
+`gps off` create and destroy the port at runtime, and it is **enabled at boot**
+(`GCSIO_GPS 1`).
+
+### GPS power saving
+
+The module is a **u-blox M6 Neo**, so at `gps on` the firmware *configures* it
+over the same two wires (`GPIO39`, the UART0 TX) and puts it into power save:
+
+| UBX frame | effect |
+|---|---|
+| `CFG-RATE` | measRate = 1000 ms — 1 Hz instead of several |
+| `CFG-PMS` | Power Save Mode, cyclic tracking (period 1 s, on-time 200 ms) |
+| `CFG-CFG` | save the config, so it survives a power cycle |
+
+It is applied **before** any NMEA is expected, so the config TX cannot collide
+with the receiver. `gps psm` re-sends the config and
+`gps psm off` disables it at runtime; set `GPS_UBX_PSM 0` to remove it at build
+time (a non-u-blox module simply ignores the frames, so leaving it on is safe).
+`gps raw` dumps what the module is producing.
+
+**`CFG-CFG` must be twelve bytes** — `clearMask` / `saveMask` / `loadMask`. It
+used to be sent with a length of **0**, which is a malformed message: a u-blox
+parser takes the length field at face value, so a frame whose length disagrees
+with its id can desync the parser mid-stream, and the bytes that get eaten as the
+next payload can leave the receiver on a *different port configuration*. The
+symptom of exactly that is bytes arriving that are not NMEA — i.e. line-shaped
+garbage in `gps raw`.
+
+**The baud is a runtime value, not a compile-time one.** `gps on` listens at
+`gpsBaud` (9600 by default) and `gps baud <rate>` changes it live — the
+bit-banged sampler reads the variable on every byte, so nothing is rebuilt or
+even restarted:
+
+    gps baud 38400
+    gps raw
+
+Sweep `4800 / 9600 / 19200 / 38400 / 57600 / 115200`. `gps raw` already tells you
+which case you are in: **no bytes** is wiring or power, **bytes with no `$`** is
+the wrong baud, and real `$..GGA` lines mean the receiver is fine and simply
+wants sky.
+
+`gps raw hex` dumps the same stream as hex, which tells the failure modes apart:
+a **baud mismatch** never produces `24 47` (`$G`) anywhere, whereas **dropped
+bytes** show the right letters with `24 47` missing in places. A clean stream
+shows `24 47 50 47 47 41` (`$GPGGA`) repeating.
 
 `ct62 boot` saves the jumper work, but the C3's ROM loader only listens on **its
 own UART0 and USB**, never on this link. So flashing still goes through headers

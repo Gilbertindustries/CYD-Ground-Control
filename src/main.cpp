@@ -1,6 +1,6 @@
 // ==========================================================================
 // CYD GCS - Ground Control Station for the ESP32-CYD (ESP32-2432S028R)
-//
+// (CYD Ground Control )
 // Streams telemetry from an ExpressLRS TX Backpack (which forwards CRSF
 // telemetry as UDP broadcast on port 14550) and renders a live HUD with an
 // artificial horizon plus battery / GPS / link / flight-mode readouts.
@@ -29,6 +29,11 @@
 #include "horizon.h"
 #include "worldmap.h"
 #include "msc_link.h"
+// shared UI contract + the Meshtastic screen module (keeps this file from
+// growing further - see src/cyd_ui.h and src/mesh_ui.h)
+#include "cyd_ui.h"
+#include "mesh_ui.h"
+#include "oshw_logo.h"      // the Open Source Hardware mark (real artwork, XBM)
 
 // dual-core: telemetry ingest runs on a FreeRTOS task pinned to core 0 while
 // the Arduino loopTask (core 1) owns the display + input.
@@ -43,39 +48,14 @@ static constexpr int8_t TOUCH_MOSI = 32;
 static constexpr int8_t TOUCH_CS   = 33;
 static constexpr int32_t TS_MINX = 200, TS_MAXX = 3700, TS_MINY = 240, TS_MAXY = 3800;
 
-// ---------------- layout ----------------------------------------------------
-static constexpr int SCREEN_W = 320;
-static constexpr int SCREEN_H = 240;
-static constexpr int HEADER_H = 24;                 // top status bar
-static constexpr int ROW_H    = 22;                 // list rows (wifi screen)
+// ---------------- layout + theme --------------------------------------------
+// SCREEN_W/H, HEADER_H, ROW_H, the theme-aware palette (COL_* and the TFT_*
+// overrides) and the Screen enum now live in src/cyd_ui.h so the screen modules
+// share them.  It is included at the top, after horizon.h - which is what makes
+// those TFT_* redefinitions effective (see the note in cyd_ui.h).
 #define FW_VER  "v0.3"                               // firmware version (splash + Info page)
 static constexpr uint32_t DIM_MS = 120000;           // auto-dim after 2 min without input
-// ---------------- theme (dark = default; toggled in the Menu, kept in NVS) ---
-// gDark flips the shared palette in one place: instead of rewriting every draw
-// call site, the common colour constants are redefined here (after TFT_eSPI /
-// horizon.h have already expanded their own fixed styling) so all existing
-// fillScreen/fillRect/setTextColor calls follow the theme automatically.
-// The horizon gauge and the navy splash keep their branding in both modes.
-static bool gDark = true;                        // false = light theme (white bg)
-
-#define COL_LINE  (gDark ? 0x1082 : 0xD6FF)      // selected-row fill
-#define COL_MUTED (gDark ? 0x8410 : 0x632C)      // secondary text
-#define COL_SOFT  (gDark ? 0xC618 : 0x4228)      // tertiary text
-#define COL_DIM   (gDark ? 0x3186 : 0x8410)      // disabled text
-#define COL_ACC   (gDark ? 0xFBE0 : 0xC300)      // amber accent (dark orange in light)
-#define COL_BAD   (gDark ? 0xF986 : 0xD800)      // red
-#define COL_GOOD  (gDark ? 0x07E0 : 0x03E0)      // green (darker on white)
-
-#undef TFT_BLACK
-#define TFT_BLACK    (gDark ? 0x0000 : 0xFFFF)   // page background
-#undef TFT_WHITE
-#define TFT_WHITE    (gDark ? 0xFFFF : 0x0000)   // primary text / map coastline
-#undef TFT_DARKGREY
-#define TFT_DARKGREY (gDark ? 0x7BEF : 0xD69A)   // status-bar background
-#undef TFT_SILVER
-#define TFT_SILVER   (gDark ? 0xC618 : 0x8410)   // secondary text / outlines
-#undef TFT_CYAN
-#define TFT_CYAN     (gDark ? 0x07FF : 0x001F)   // map "own" pin (blue on white)
+bool gDark = true;                                   // false = light theme (white bg)
 
 // telemetry / backpack
 static constexpr uint16_t TLM_PORT = 14550;         // ELRS backpack UDP port
@@ -89,8 +69,7 @@ static constexpr float BATT_FULL  = 4.20f;
 static constexpr float BATT_EMPTY = 3.30f;
 
 // ---------------- screens ---------------------------------------------------
-enum Screen { SCR_SPLASH, SCR_WIFI, SCR_KEYS, SCR_HUD, SCR_MENU, SCR_NET, SCR_PARAMS, SCR_CMDS, SCR_MAP,
-              SCR_TLM, SCR_LEDS, SCR_NUM, SCR_PTUNE, SCR_PALL, SCR_KNOWN, SCR_SETTINGS, SCR_INFO, SCR_MESH, SCR_MESHLOG, SCR_MESHLOGO, SCR_MSC };
+// the Screen enum now lives in src/cyd_ui.h (shared with the screen modules)
 
 // telemetry source (menu-switchable; persisted in NVS)
 enum TlmSource { TLM_CRSF = 0, TLM_MSP = 1, TLM_MAVLINK = 2 };
@@ -120,7 +99,7 @@ static const char *tlmTransportName(TlmTransport t) {
 // ---------------- state -----------------------------------------------------
 static SPIClass touchSPI(VSPI);
 static XPT2046_Touchscreen ts(TOUCH_CS);
-static TFT_eSPI tft;
+TFT_eSPI tft;                    // non-static: the screen modules draw to it (cyd_ui.h)
 static Preferences prefs;
 static WiFiUDP udp;
 
@@ -167,7 +146,15 @@ static char kbBuf[65] = {0};       // password being typed
 static int kbLen = 0;
 static int kbCursor = 0;           // index into keyboard grid
 static char kbTargetSsid[33];      // network being joined
-enum KbTarget : uint8_t { KB_SSID = 0, KB_PARAM_SEARCH = 1 };
+enum KbTarget : uint8_t { KB_SSID = 0, KB_PARAM_SEARCH = 1, KB_MESH_TEXT = 2 };
+static char kbTitle[40] = "";      // KB_MESH_TEXT: "To <peer>" (see uiComposeOpen)
+// keyboard state that goScreen() resets on entry, so it must be declared before
+// goScreen() (the rest of the keyboard lives further down)
+static bool kbCaps = false;        // CAPS lock (function key)
+static int  kbPainted = -1;        // cursor cell last painted (-1 = full repaint)
+// keyboard shape - referenced by goScreen() and the physical-button handler, so
+// it has to be visible before them (the key tables live further down)
+static constexpr int KB_FULLROWS = 5, KB_PERROW = 10, KB_FNKEYS = 5;
 static KbTarget kbTgt = KB_SSID;   // what the keyboard is editing right now
 
 // telemetry submenu / LED submenu / numeric keypad state
@@ -292,44 +279,10 @@ static uint32_t linkLastMs = 0;
 static bool linkSeen = false, linkUpShown = false, linkHbSeen = false;
 static char rxLine[256]; static uint8_t rxLen = 0; static bool rxOverflow = false; static int linkPos = 0;
 
-// ---- Meshtastic tab (fed by the S3 over the link, "msh:" lines) -------------
-// The CYD never talks to the radio: the S3 runs the Meshtastic proto handshake
-// and forwards what it found (see src/gcsio-fw/gcsio_main.cpp).
-//   msh:boot,<stage>   off|launcher|mesh|link|config|ready|fail
-//   msh:info,<node>,<fw>,<cnt>            our node num, firmware, nodedb count
-//   msh:node,<num>,<short>,<snr>,<hop>,<fav>
-//   msh:end,<cnt>
-static char     mshStage[14] = "off";
-static char     mshNode[12]  = "";      // radio's node number, hex
-static char     mshFw[24]    = "";      // firmware version
-static int      mshCount     = 0;       // nodedb count the S3 reported
-#define MSH_MAX  32
-static uint32_t mshId[MSH_MAX];
-static char     mshName[MSH_MAX][7];
-static float    mshSnr[MSH_MAX];
-static uint8_t  mshHop[MSH_MAX], mshFav[MSH_MAX];
-static int      mshNodes = 0, mshScroll = 0;   // nodes received / list scroll
-static uint32_t mshMs = 0;                     // when the last msh: line arrived
-#define MSH_ROW_H 14                            // node-row pitch (font 1)
-#define MSH_ROWS  9                             // visible node rows
-#define MSH_LINES 16                            // dirty-gated line slots
-
-// ---- Meshtastic boot console -----------------------------------------------
-// Starting the radio is:  ct62 mon on  ->  ct62 mesh  ->  (ready)  ct62 mon off
-// The S3 mirrors its own console to us while that runs, so the bring-up is
-// watched on the device exactly as it appears in a terminal.
-#define MLOG_LINES 14                            // visible log rows
-#define MLOG_LEN   56
-static char     mlog[MLOG_LINES][MLOG_LEN];
-static int      mlogHead = 0, mlogCount = 0;     // ring, newest at mlogHead-1
-static uint32_t mlogGen  = 0;                    // bumped per new line
-static bool     mshStarted = false;              // has the user said "yes"?
-// The splash that plays once the MODEM has finished booting (inside the
-// Meshtastic tab - never on the CYD's own power-on).
-#define MSH_GREEN    0x2F4D                      // brand green, RGB565
-#define MSH_LOGO_MS  1800
-static uint32_t mshLogoMs = 0;
-static uint32_t mshLogMs  = 0;                   // when the boot console opened
+// ---- Meshtastic tab ---------------------------------------------------------
+// The tab (node list, boot console, splash, node detail, messaging) lives in
+// src/mesh_ui.cpp - see src/mesh_ui.h for the link protocol it consumes.  This
+// file only dispatches to it.
 
 // GCS battery reported by the Pico ("bat:<volts>" / "bat:charging_started" /
 // "bat:charge_stopped"), for the header icon
@@ -345,6 +298,14 @@ static double gcsLat = 0, gcsLon = 0;
 static int gcsSats = 0;
 static float gcsHdop = 0;
 static uint32_t gcsFixMs = 0;
+
+// ---- Power page (Settings -> Power) ----------------------------------------
+// Fed by the S3's `pwr:` line (see src/gcsio-fw pollBattery): the compensated
+// pack voltage, the raw INA219 bus voltage, the battery current and the
+// estimated charger current.  The % is computed here from the compensated volts.
+static float    pwrVcomp = 0, pwrVraw = 0, pwrVocv = 0;
+static int      pwrIBat = 0, pwrIChg = 0;
+static uint32_t pwrMs = 0;
 
 // touch gesture tracking
 static bool tDown = false; static int16_t downX = 0, downY = 0;
@@ -382,9 +343,12 @@ static void knownJoin(int i);
 static void drawSettings();
 static void settingsActivate();
 static void drawInfo();
+static void drawPower(bool force = false);
 static void drawMsc();
 static void drawKeys();
 static void kbSyncCursor();
+static void drawKeyCell(int idx);      // the physical button repaints keys (CAPS)
+static void drawKbField();
 static void numSyncCursor();
 static void drawHud(bool force);
 static void drawMenu();
@@ -394,11 +358,6 @@ static void drawNetMenu();
 static void drawParams();
 static void drawCmds();
 static void drawMap();
-static void drawMesh(bool force);
-static void drawMeshLog(bool force);
-static void drawMeshLogo();
-static void mlogPush(const char *s);
-static void handleMsh(const char *v);
 static void netActivate();
 static void paramsActivate();
 static void cmdsActivate();
@@ -767,10 +726,23 @@ static void tlmSocketOpen() {
   }
 }
 
+// ---- low power: CPU downclock + WiFi modem sleep ---------------------------
+// Measured ~450 mA at 3.9 V (CYD ~276 mA of it).  The two levers are applied at
+// deliberately different moments:
+//   * the CPU is downclocked BEFORE the radio starts - WiFi needs 80/160/240 MHz
+//     and the frequency must not change while the radio is spooling up
+//   * modem sleep is enabled AFTER the link is up, because sleeping during the
+//     join makes association much slower
+#define CYD_CPU_MHZ  160        // down from 240
+
 static void beginConnect(const char *s, const char *p) {
   wifiConnecting = true;
   wifiStartMs = millis();
   Serial.printf("[wifi] connecting to \"%s\"\n", s);
+  if (getCpuFrequencyMhz() != CYD_CPU_MHZ) {          // see the low-power note above
+    setCpuFrequencyMhz(CYD_CPU_MHZ);
+    Serial.printf("[pwr] cpu -> %u MHz\n", (unsigned)getCpuFrequencyMhz());
+  }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.disconnect(false, false);
@@ -787,6 +759,10 @@ static void pollConnect() {
                   WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str());
     knownPromote(ssid, pass);         // last-used jumps to the front (boot order)
     tryIdx = -1;
+    // The link is up, so let the radio doze between beacons (~40-70 mA).
+    WiFi.setSleep(true);
+    Serial.printf("[pwr] wifi modem sleep on   cpu %u MHz   heap %u\n",
+                  (unsigned)getCpuFrequencyMhz(), (unsigned)ESP.getFreeHeap());
     tlmSocketOpen();
     startTlmTask();                    // hand telemetry ingest to core 0
     goScreen(SCR_HUD);                 // full redraw clears any joining text
@@ -1060,7 +1036,7 @@ static void onEncoder(int d) {
     } else {
       setSel += d;
       if (setSel < 0) setSel = 0;
-      if (setSel > 7) setSel = 7;
+      if (setSel > 8) setSel = 8;
       drawSettings();
     }
   } else if (scr == SCR_KEYS) {
@@ -1130,13 +1106,8 @@ static void onEncoder(int d) {
     if (cmdSel < 0) cmdSel = 0;
     if (cmdSel > 4) cmdSel = 4;
     drawCmds();
-  } else if (scr == SCR_MESH) {
-    mshScroll += d;                        // scroll the node DB
-    int maxTop = mshNodes - MSH_ROWS;
-    if (maxTop < 0) maxTop = 0;
-    if (mshScroll > maxTop) mshScroll = maxTop;
-    if (mshScroll < 0) mshScroll = 0;
-    drawMesh(false);
+  } else if (scr == SCR_MESH || scr == SCR_MESHDETAIL || scr == SCR_MESHTHREAD) {
+    meshUiEncoder(d);                      // Meshtastic tab (module: src/mesh_ui.cpp)
   } else if (scr == SCR_MAP) {
     goScreen(SCR_MENU);   // no rows here; any knob move exits
   }
@@ -1158,25 +1129,9 @@ static void onLinkClick() {
     ledActivate();
   } else if (scr == SCR_NUM) {
     numKeyAt(numCursor);
-  } else if (scr == SCR_MESH) {
-    if (!mshStarted) {                      // the prompt: click = YES, start it
-      mshStarted = true;
-      mlogHead = 0; mlogCount = 0; mlogGen++;
-      mshLogMs = millis();
-      strcpy(mshStage, "off");
-      Serial1.println("ct62 mon on");       // mirror the S3's console to us
-      Serial1.println("ct62 mesh");         // walk the launcher, boot it, read it
-      goScreen(SCR_MESHLOG);
-    } else {                                // already up: just re-read the node DB
-      strcpy(mshStage, "link");
-      Serial1.println("msh");
-      drawMesh(false);
-    }
-  } else if (scr == SCR_MESHLOG) {
-    Serial1.println("ct62 mon off");        // leave the console pane, stop mirroring
-    goScreen(SCR_MENU);
-  } else if (scr == SCR_MESHLOGO) {
-    goScreen(SCR_MESH);                     // tap skips the splash
+  } else if (scr == SCR_MESH || scr == SCR_MESHLOG || scr == SCR_MESHLOGO ||
+             scr == SCR_MESHDETAIL || scr == SCR_MESHTHREAD) {
+    meshUiClick();                          // Meshtastic tab (module: src/mesh_ui.cpp)
   } else if (scr == SCR_MAP) {
     goScreen(SCR_MENU);   // tap exits to menu
   } else if (scr == SCR_PARAMS) {
@@ -1220,10 +1175,12 @@ static void onLinkBack() {
   }
   if (scr == SCR_KNOWN) { goScreen(SCR_NET); return; }        // known list -> Network menu
   if (scr == SCR_SETTINGS) { goScreen(SCR_MENU); return; }
-  if (scr == SCR_INFO) { goScreen(SCR_SETTINGS); return; }    // Info lives under Settings
+  if (scr == SCR_INFO || scr == SCR_POWER) { goScreen(SCR_SETTINGS); return; }    // Info lives under Settings
   if (scr == SCR_NUM) { goScreen(SCR_TLM); return; }    // cancel numeric edit
   if (scr == SCR_KEYS) {                                // cancel keyboard
-    goScreen(kbTgt == KB_PARAM_SEARCH ? SCR_PALL : SCR_WIFI);
+    if      (kbTgt == KB_PARAM_SEARCH) goScreen(SCR_PALL);
+    else if (kbTgt == KB_MESH_TEXT)    goScreen(SCR_MESHDETAIL);
+    else                               goScreen(SCR_WIFI);
     return;
   }
   if (scr == SCR_PTUNE && paramEditing) {               // cancel an edit first
@@ -1245,9 +1202,9 @@ static void onLinkBack() {
   if (scr == SCR_LEDS) { goScreen(SCR_SETTINGS); return; }    // LEDs live under Settings
   if (scr == SCR_NET) { goScreen(SCR_SETTINGS); return; }     // Network lives under Settings
   if (scr == SCR_CMDS || scr == SCR_MAP ||
-      scr == SCR_TLM  || scr == SCR_MESH) { goScreen(SCR_MENU); return; }
-  if (scr == SCR_MESHLOG) { Serial1.println("ct62 mon off"); goScreen(SCR_MENU); return; }
-  if (scr == SCR_MESHLOGO) { goScreen(SCR_MESH); return; }     // hold skips the splash
+      scr == SCR_TLM) { goScreen(SCR_MENU); return; }
+  if (scr == SCR_MESH || scr == SCR_MESHLOG || scr == SCR_MESHLOGO ||
+      scr == SCR_MESHDETAIL || scr == SCR_MESHTHREAD) { meshUiBack(); return; }
   if (scr == SCR_MENU) { goScreen(SCR_HUD); return; }
   if (scr == SCR_WIFI) {
     goScreen(WiFi.status() == WL_CONNECTED ? SCR_HUD : SCR_NET);  // never get stuck
@@ -1257,246 +1214,11 @@ static void onLinkBack() {
 }
 
 // ==========================================================================
-// Meshtastic tab - everything it shows is fed by the S3 over the link
+// Meshtastic tab  ->  src/mesh_ui.cpp
 // ==========================================================================
-// See the `msh:` protocol note next to the msh* globals; the S3 side that
-// actually reads the radio is c3Proto() in src/gcsio-fw/gcsio_main.cpp.
-#define MSH_LINE_MAX 64
-static char     mshCache[MSH_LINES][MSH_LINE_MAX];
-static uint16_t mshCacheCol[MSH_LINES];           // cached colour per slot
-
-// One dirty-gated line: repaints its strip only when the text OR the colour
-// changed, so a static screen (or a repeated `msh:` burst) pushes zero pixels -
-// the same rule the rest of the UI follows.
-static void mshRow(int slot, int x, int y, int font, const char *txt, uint16_t col) {
-  if (slot < 0 || slot >= MSH_LINES) return;
-  if (strcmp(mshCache[slot], txt) == 0 && mshCacheCol[slot] == col) return;
-  strncpy(mshCache[slot], txt, MSH_LINE_MAX - 1);
-  mshCache[slot][MSH_LINE_MAX - 1] = 0;
-  mshCacheCol[slot] = col;
-  tft.fillRect(0, y, SCREEN_W, (font == 2) ? 18 : 12, TFT_BLACK);
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(col, TFT_BLACK);
-  if (*txt) tft.drawString(txt, x, y, font);
-}
-
-// ---- the mirrored console pane --------------------------------------------
-// Colour-code the S3's console so a glance finds the interesting line: faults
-// red, `mesh:` amber, `proto:` cyan, the C3 link dim, milestones green.
-static uint16_t mlogColor(const char *s) {
-  if (!strncmp(s, "!!", 2))                                  return COL_BAD;
-  if (strstr(s, "CRASH")   || strstr(s, "COLLAPSE") ||
-      strstr(s, "no answer") || strstr(s, "EMPTY") ||
-      strstr(s, "failed")  || strstr(s, "error"))            return COL_BAD;
-  if (!strncmp(s, "===", 3))                                 return COL_ACC;
-  if (strstr(s, "SUCCESS") || strstr(s, "ready"))            return COL_GOOD;
-  if (!strncmp(s, "proto<", 6))                              return COL_SOFT;
-  if (!strncmp(s, "proto:", 6))                              return TFT_CYAN;
-  if (!strncmp(s, "mesh:", 5))                               return COL_ACC;
-  if (!strncmp(s, "C3<", 3) || !strncmp(s, "C3>", 3) ||
-      !strncmp(s, "C3 ", 3))                                 return COL_MUTED;
-  return TFT_SILVER;
-}
-
-static void mlogPush(const char *s) {
-  strncpy(mlog[mlogHead], s, MLOG_LEN - 1);
-  mlog[mlogHead][MLOG_LEN - 1] = 0;
-  mlogHead = (mlogHead + 1) % MLOG_LINES;
-  if (mlogCount < MLOG_LINES) mlogCount++;
-  mlogGen++;
-}
-
-// The S3's console while it starts the radio: oldest at the top, newest at the
-// bottom, tiny font - a terminal pane.  Per-line dirty gating (mshRow), so a
-// burst of log lines only repaints the rows that actually changed.
-static void drawMeshLog(bool force) {
-  if (force) { memset(mshCache, 0, sizeof(mshCache)); memset(mshCacheCol, 0, sizeof(mshCacheCol)); }
-
-  mshRow(0, 4, HEADER_H + 2, 2, "Meshtastic boot", COL_ACC);
-
-  const char *st = mshStage;
-  uint16_t    sc = COL_ACC;
-  if      (!strcmp(mshStage, "ready"))    { st = "ready";                      sc = COL_GOOD; }
-  else if (!strcmp(mshStage, "fail"))     { st = "no answer - check the link";  sc = COL_BAD;  }
-  else if (!strcmp(mshStage, "config"))   { st = "reading config ...";          sc = COL_ACC;  }
-  else if (!strcmp(mshStage, "link"))     { st = "opening the proto link ...";  sc = COL_ACC;  }
-  else if (!strcmp(mshStage, "launcher")) { st = "launcher [SELECT APP]";       sc = COL_ACC;  }
-  else if (!strcmp(mshStage, "mesh"))     { st = "booting meshtastic ...";      sc = COL_ACC;  }
-  else                                    { st = "starting ...";                sc = COL_ACC;  }
-  char b[MLOG_LEN];
-  snprintf(b, sizeof(b), "%s", st);
-  mshRow(1, 4, HEADER_H + 20, 1, b, sc);
-
-  const int top   = HEADER_H + 32;
-  const int pitch = 12;
-  const int first = (mlogCount < MLOG_LINES) ? 0 : mlogHead;
-  for (int i = 0; i < MLOG_LINES; i++) {
-    if (i < mlogCount) snprintf(b, sizeof(b), "%s", mlog[(first + i) % MLOG_LINES]);
-    else               b[0] = 0;
-    mshRow(2 + i, 2, top + i * pitch, 1, b, *b ? mlogColor(b) : TFT_SILVER);
-  }
-}
-
-// --------------------------------------------------------------------------
-// Meshtastic splash
-// --------------------------------------------------------------------------
-// Plays once the MODEM has finished booting - i.e. on the way out of the boot
-// console, before the node list.  This is part of the Meshtastic tab, not the
-// CYD's own power-on, which keeps its navy splash.
-static void drawMeshLogo() {
-  tft.fillScreen(TFT_BLACK);
-  drawStatus(true);                              // status bar back on top
-
-  // the mark: a green badge with the "M" (two peaks) knocked out of it
-  const int bx = SCREEN_W / 2 - 44;
-  const int by = 46;
-  const int bs = 88;
-  tft.fillRoundRect(bx, by, bs, bs, 16, MSH_GREEN);
-  tft.fillTriangle(bx + 12, by + 62, bx + 32, by + 26, bx + 52, by + 62, TFT_WHITE);
-  tft.fillTriangle(bx + 38, by + 62, bx + 58, by + 26, bx + 78, by + 62, TFT_WHITE);
-
-  tft.setTextDatum(TC_DATUM);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString("Meshtastic", SCREEN_W / 2, by + bs + 8, 4);
-
-  char b[48];
-  if (mshNode[0]) snprintf(b, sizeof(b), "%s    %d nodes", mshNode, mshCount);
-  else            snprintf(b, sizeof(b), "radio ready");
-  tft.setTextColor(MSH_GREEN, TFT_BLACK);
-  tft.drawString(b, SCREEN_W / 2, by + bs + 44, 2);
-}
-
-static void drawMesh(bool force) {
-  if (force) { memset(mshCache, 0, sizeof(mshCache)); memset(mshCacheCol, 0, sizeof(mshCacheCol)); }
-
-  char b[MSH_LINE_MAX];
-
-  mshRow(0, 4, HEADER_H + 2, 2, "Meshtastic", COL_ACC);
-
-  // Entry state: nothing is read from the radio until the user says yes, so a
-  // deliberate start is always explicit (and never a pointless read of a chip
-  // that is still held in reset).
-  if (!mshStarted) {
-    const char *st = mshStage;
-    uint16_t    sc = COL_ACC;
-    if      (!strcmp(mshStage, "ready")) { st = "already up";        sc = COL_GOOD; }
-    else if (!strcmp(mshStage, "off"))   { st = "radio held in reset"; sc = COL_MUTED; }
-    else                                 { st = "state unknown yet";  sc = COL_MUTED; }
-    mshRow(1, 4, HEADER_H + 34, 2, "Start Meshtastic?", TFT_WHITE);
-    snprintf(b, sizeof(b), "%s", st);
-    mshRow(2, 4, HEADER_H + 58, 1, b, sc);
-    mshRow(3, 4, SCREEN_H - 10, 1, "click:yes     hold:no", COL_MUTED);
-    // make sure the node list underneath is gone
-    for (int i = 4; i < MSH_LINES; i++) mshRow(i, 4, 100 + (i - 4) * MSH_ROW_H, 1, "", TFT_SILVER);
-    return;
-  }
-
-  // boot / link stage, colour-coded so "what is it doing" reads at a glance
-  const char *st = mshStage;
-  uint16_t    sc = COL_ACC;
-  if      (!strcmp(mshStage, "ready"))    { st = "ready";                      sc = COL_GOOD; }
-  else if (!strcmp(mshStage, "fail"))     { st = "no answer - check the link";  sc = COL_BAD;  }
-  else if (!strcmp(mshStage, "off"))      { st = "radio is held in reset";      sc = COL_MUTED; }
-  else if (!strcmp(mshStage, "config"))   { st = "reading config ...";          sc = COL_ACC;  }
-  else if (!strcmp(mshStage, "link"))     { st = "opening the proto link ...";  sc = COL_ACC;  }
-  else if (!strcmp(mshStage, "launcher")) { st = "launcher [SELECT APP]";       sc = COL_ACC;  }
-  else if (!strcmp(mshStage, "mesh"))     { st = "booting meshtastic ...";      sc = COL_ACC;  }
-  snprintf(b, sizeof(b), "%s", st);
-  mshRow(1, 4, HEADER_H + 20, 2, b, sc);
-
-  // the node list header - the app's "NODES" strip, plus who *we* are
-  snprintf(b, sizeof(b), "NODES %d   %s   fw %s", mshCount,
-           mshNode[0] ? mshNode : "-", mshFw[0] ? mshFw : "-");
-  mshRow(2, 4, HEADER_H + 40, 2, b, TFT_SILVER);
-
-  // one row per node, app style: our own is marked ">" and highlighted
-  const int      top = HEADER_H + 60;
-  const uint32_t me  = (uint32_t)strtoul(mshNode, NULL, 16);
-  for (int i = 0; i < MSH_ROWS; i++) {
-    const int idx = mshScroll + i;
-    bool mine = false;
-    if (idx < mshNodes) {
-      mine = (mshId[idx] == me);
-      snprintf(b, sizeof(b), "%c%04X %-6s %6.1f dB  %uh%s",
-               mine ? '>' : ' ', (unsigned)(mshId[idx] & 0xFFFF), mshName[idx],
-               mshSnr[idx], (unsigned)mshHop[idx], mshFav[idx] ? " *" : "");
-    } else {
-      b[0] = 0;
-    }
-    mshRow(3 + i, 4, top + i * MSH_ROW_H, 1, b, (idx < mshNodes && mine) ? COL_ACC : TFT_SILVER);
-  }
-
-  // footer: how to drive it + where we are in the list
-  if (mshNodes > MSH_ROWS)
-    snprintf(b, sizeof(b), "click:boot/refresh  hold:menu   %d-%d/%d",
-             mshScroll + 1, mshScroll + MSH_ROWS, mshNodes);
-  else
-    snprintf(b, sizeof(b), "click:boot/refresh   hold:menu");
-  mshRow(3 + MSH_ROWS, 4, SCREEN_H - 10, 1, b, COL_MUTED);
-}
-
-// parse one "msh:" payload (the text after "msh:")
-static void handleMsh(const char *v) {
-  mshMs = millis();
-
-  if (!strncmp(v, "boot,", 5)) {
-    strncpy(mshStage, v + 5, sizeof(mshStage) - 1);
-    mshStage[sizeof(mshStage) - 1] = 0;
-    if (scr == SCR_MESH)    drawMesh(false);
-    if (scr == SCR_MESHLOG) {
-      drawMeshLog(false);
-      if (!strcmp(mshStage, "ready")) {       // modem booted: stop, splash, then the UI
-        Serial1.println("ct62 mon off");
-        mshStarted = true;
-        mshLogoMs = millis();
-        goScreen(SCR_MESHLOGO);
-      }
-    }
-    return;
-  }
-
-  if (!strncmp(v, "info,", 5)) {
-    char t[72]; strncpy(t, v + 5, sizeof(t) - 1); t[sizeof(t) - 1] = 0;
-    char *c1 = strchr(t, ',');
-    if (!c1) return;
-    *c1 = 0;
-    char *c2 = strchr(c1 + 1, ',');
-    if (!c2) return;
-    *c2 = 0;
-    strncpy(mshNode, t, sizeof(mshNode) - 1);   mshNode[sizeof(mshNode) - 1] = 0;
-    strncpy(mshFw, c1 + 1, sizeof(mshFw) - 1);  mshFw[sizeof(mshFw) - 1] = 0;
-    mshCount = atoi(c2 + 1);
-    mshNodes = 0; mshScroll = 0;            // a fresh info starts a fresh DB
-    if (scr == SCR_MESH) drawMesh(false);
-    return;
-  }
-
-  if (!strncmp(v, "node,", 5)) {
-    if (mshNodes >= MSH_MAX) return;
-    char t[72]; strncpy(t, v + 5, sizeof(t) - 1); t[sizeof(t) - 1] = 0;
-    char *f[5] = {0}; int nf = 0; char *q = t;
-    while (nf < 5 && q) {
-      f[nf++] = q;
-      char *c = strchr(q, ',');
-      if (c) { *c = 0; q = c + 1; } else q = NULL;
-    }
-    if (nf < 5) return;
-    mshId[mshNodes]  = (uint32_t)strtoul(f[0], NULL, 16);
-    strncpy(mshName[mshNodes], f[1], 6); mshName[mshNodes][6] = 0;
-    mshSnr[mshNodes] = atof(f[2]);
-    mshHop[mshNodes] = (uint8_t)atoi(f[3]);
-    mshFav[mshNodes] = (uint8_t)atoi(f[4]);
-    mshNodes++;
-    if (scr == SCR_MESH) drawMesh(false);
-    return;
-  }
-
-  if (!strncmp(v, "end,", 4)) {
-    mshCount = atoi(v + 4);
-    if (scr == SCR_MESH) drawMesh(false);
-    return;
-  }
-}
+// The tab used to be implemented here; it now lives in its own module so this
+// file stops growing.  main.cpp only dispatches to it - see the onEncoder /
+// onLinkClick / onLinkBack / goScreen / link-parser sites below.
 
 static void handleLinkMsg(const char *m) {
   linkSeen = true; linkLastMs = millis();
@@ -1520,6 +1242,24 @@ static void handleLinkMsg(const char *m) {
       gcsBattSeen = true;
     }
     if (scr != SCR_SPLASH) drawStatus();   // refresh the header battery icon
+    return;
+  }
+  // the IO board's power picture for Settings -> Power:
+  //   "pwr:<compensated V>,<raw bus V>,<battery mA>,<charging mA>"
+  if (!strncmp(m, "pwr:", 4)) {
+    const char *p = m + 4;
+    char *e;
+    pwrVcomp = (float)strtod(p, &e); if (*e != ',') return;
+    p = e + 1;
+    pwrVraw  = (float)strtod(p, &e); if (*e != ',') return;
+    p = e + 1;
+    pwrIBat  = (int)strtol(p, &e, 10); if (*e != ',') return;
+    p = e + 1;
+    pwrIChg  = (int)strtol(p, &e, 10);
+    pwrVocv  = pwrVcomp;                       // older firmware has no 5th field
+    if (*e == ',') pwrVocv = (float)strtod(e + 1, NULL);
+    pwrMs    = millis();
+    if (scr == SCR_POWER) drawPower(false);
     return;
   }
   // GCS operator GPS fix from the Pico's GPS module:
@@ -1563,16 +1303,35 @@ static void handleLinkMsg(const char *m) {
     return;
   }
   // the S3's own console, mirrored while the radio boots ("ct62 mon on")
-  if (m[0] == 'l' && m[1] == 'o' && m[2] == 'g' && m[3] == ':') { mlogPush(m + 4); return; }
-  // Meshtastic tab, fed by the S3 (see src/gcsio-fw/gcsio_main.cpp)
-  if (m[0] == 'm' && m[1] == 's' && m[2] == 'h' && m[3] == ':') { handleMsh(m + 4); return; }
+  if (m[0] == 'l' && m[1] == 'o' && m[2] == 'g' && m[3] == ':') { meshUiOnLog(m + 4); return; }
+  // Meshtastic messaging + tab, fed by the S3 (module: src/mesh_ui.cpp)
+  if (!strncmp(m, "msgsent:", 8)) { meshUiOnSent(m + 8); return; }
+  if (!strncmp(m, "msg:", 4))     { meshUiOnMsg(m + 4);  return; }
+  if (!strncmp(m, "msh:", 4))     { meshUiOnMsh(m + 4);  return; }
   if (m[0] == 'r' && m[1] == 't' && m[2] == ':') {
     int n = atoi(m + 3); onEncoder(n - linkPos); linkPos = n; return;
   }
   // legacy Arduino dialect
   if (m[0] == 'E' && m[1] == ':')       onEncoder(atoi(m + 2));
   else if (m[0] == 'S' && m[1] == '\0') onLinkClick();
-  else if (m[0] == 'B' && m[1] == ':')  onLinkBack();
+  else if (m[0] == 'B' && m[1] == ':') {
+    // The IO board's physical button that is not the encoder (SW2 -> "B:1").
+    // Its job depends on where you are:
+    //   keyboard open   -> CAPS LOCK
+    //   Meshtastic tab  -> refresh the radio (re-read the DB + poll messages)
+    //   anywhere else   -> BACK
+    if (scr == SCR_KEYS) {
+      kbCaps = !kbCaps;
+      kbPainted = -1;                       // every letter face just changed
+      for (int i = 0; i < KB_FULLROWS * KB_PERROW + KB_FNKEYS; i++) drawKeyCell(i);
+      drawKbField();
+    } else if (scr == SCR_MESH || scr == SCR_MESHDETAIL || scr == SCR_MESHTHREAD) {
+      Serial1.println("msh");               // re-read the radio (node DB)
+      Serial1.println("mshpoll");           // and pick up anything queued
+    } else {
+      onLinkBack();
+    }
+  }
 }
 
 static void pollInputLink() {
@@ -1614,7 +1373,7 @@ static void goScreen(Screen s) {
   // force: the screen was just cleared, so the header must repaint once (and
   // bump uiGen so the hud/map caches below know their pixels are gone too)
   if (s == SCR_WIFI)   { netSel = 0; netScroll = 0; scanFail = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawWifiList(); startScan(); }
-  else if (s == SCR_KEYS) { tft.fillScreen(TFT_BLACK); drawStatus(true); drawKeys(); }
+  else if (s == SCR_KEYS) { kbCaps = false; kbPainted = -1; tft.fillScreen(TFT_BLACK); drawStatus(true); drawKeys(); }
   else if (s == SCR_MENU) { menuSel = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawMenu(); }
   else if (s == SCR_HUD)  { tft.fillScreen(TFT_BLACK); drawStatus(true); drawHud(true); }
   else if (s == SCR_NET)   { netMenuSel = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawNetMenu(); }
@@ -1628,10 +1387,13 @@ static void goScreen(Screen s) {
   else if (s == SCR_NUM)   { tft.fillScreen(TFT_BLACK); drawStatus(true); drawNumPad(); }
   else if (s == SCR_KNOWN) { knownSel = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawKnown(); }
   else if (s == SCR_SETTINGS) { setSel = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawSettings(); }
-  else if (s == SCR_INFO)     { tft.fillScreen(TFT_BLACK); drawStatus(true); drawInfo(); }
-  else if (s == SCR_MESH)     { mshScroll = 0; tft.fillScreen(TFT_BLACK); drawStatus(true); drawMesh(true); }
-  else if (s == SCR_MESHLOG)  { tft.fillScreen(TFT_BLACK); drawStatus(true); drawMeshLog(true); }
-  else if (s == SCR_MESHLOGO) { drawMeshLogo(); }
+  else if (s == SCR_INFO)      { tft.fillScreen(TFT_BLACK); drawStatus(true); drawInfo(); }
+  else if (s == SCR_POWER)     { tft.fillScreen(TFT_BLACK); drawStatus(true); drawPower(true); }
+  else if (s == SCR_MESH)       meshUiBeginList();
+  else if (s == SCR_MESHLOG)    meshUiBeginLog();
+  else if (s == SCR_MESHLOGO)   meshUiBeginLogo();
+  else if (s == SCR_MESHDETAIL) meshUiBeginDetail();
+  else if (s == SCR_MESHTHREAD) meshUiBeginThread();
   else if (s == SCR_MSC) {
     mscBegin();                           // mount the SD card (HSPI)
     tft.fillScreen(TFT_BLACK); drawStatus(true); drawMsc();
@@ -1679,7 +1441,7 @@ static void menuActivate() {
     case 3: goScreen(SCR_CMDS); break;                         // commands page
     case 4: goScreen(SCR_MAP); break;                          // world map / GPS
     case 5: goScreen(SCR_SETTINGS); break;                     // settings submenu
-    case 6: mshStarted = false; goScreen(SCR_MESH); break;     // Meshtastic tab (prompts)
+    case 6: meshUiEnterFromMenu(); break;                      // Meshtastic tab (prompts)
   }
 }
 
@@ -1702,9 +1464,10 @@ static void settingsActivate() {
       if (!autoDim && dimmed) { dimmed = false; applyBrightness(); }
       drawSettings();
       break;
-    case 5: goScreen(SCR_MSC); break;                         // MSC (SD over UART)
-    case 6: goScreen(SCR_INFO); break;                        // system info
-    case 7: goScreen(SCR_MENU); break;                        // back
+    case 5: goScreen(SCR_POWER); break;                       // battery / power detail
+    case 6: goScreen(SCR_MSC); break;                         // MSC (SD over UART)
+    case 7: goScreen(SCR_INFO); break;                        // system info
+    case 8: goScreen(SCR_MENU); break;                        // back
   }
 }
 
@@ -1865,20 +1628,27 @@ static void paramsActivate() {
 }
 
 // ==========================================================================
-// keyboard (for entering a WiFi password with the encoder or touch)
+// keyboard (Wi-Fi password / param search / mesh message)
 // ==========================================================================
-// 7 full rows of 10 + one function row of 4  =>  74 keys
-static const char *KB_ROWS[7] = {
+// FIVE rows + a function row of five.  The old layout spelled out a second set
+// of rows in capitals, which made the keyboard 7 rows tall for no reason - the
+// CAPS key (function row) gives case instead, so the keys are fewer and taller
+// and there is room for the symbols that used to live only in the capital rows.
+static const char *KB_ROWS[5] = {
   "1234567890",
   "qwertyuiop",
   "asdfghjkl-",
   "zxcvbnm_.@",
-  "QWERTYUIOP",
-  "ASDFGHJKL:",
-  "ZXCVBNM! ?",
+  ":;!?/+=&%#",
 };
-static const char *KB_FN[4] = { "DEL", "SPC", "ESC", "OK" };
-static constexpr int KB_FULLROWS = 7, KB_PERROW = 10;
+// function row: DEL SPC CAPS ESC OK   (CAPS is index 2)
+static const char *KB_FN[5] = { "DEL", "SPC", "CAPS", "ESC", "OK" };
+
+// CAPS only affects letters; digits/symbols are already their own row
+static char kbCase(char c) {
+  if (kbCaps && c >= 'a' && c <= 'z') return (char)(c - 'a' + 'A');
+  return c;
+}
 
 // --- keyboard painting helpers ----------------------------------------------
 // Every cell paints its OWN full background, so a delta repaint fully covers
@@ -1887,11 +1657,10 @@ static constexpr int KB_FULLROWS = 7, KB_PERROW = 10;
 static int kbTop()  { return HEADER_H + 46; }
 static int kbKh()   { return (SCREEN_H - kbTop() - 16) / (KB_FULLROWS + 1); }
 static int kbKw()   { return SCREEN_W / KB_PERROW; }
-static int kbFw()   { return SCREEN_W / 4; }
-static int kbPainted = -1;                 // cursor cell last painted (-1 = full)
+static int kbFw()   { return SCREEN_W / KB_FNKEYS; }
 
 static void drawKeyCell(int idx) {
-  if (idx < 0 || idx >= KB_FULLROWS * KB_PERROW + 4) return;
+  if (idx < 0 || idx >= KB_FULLROWS * KB_PERROW + KB_FNKEYS) return;
   int top = kbTop(), kh = kbKh();
   bool cur = (idx == kbCursor);
   if (idx < KB_FULLROWS * KB_PERROW) {
@@ -1900,15 +1669,19 @@ static void drawKeyCell(int idx) {
     tft.fillRect(x + 1, y + 1, kbKw() - 2, kh - 2, cur ? COL_ACC : 0x18C3);
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(cur ? TFT_BLACK : TFT_WHITE, cur ? COL_ACC : 0x18C3);
-    char s[2] = { KB_ROWS[r][c], 0 };
+    char s[2] = { kbCase(KB_ROWS[r][c]), 0 };      // CAPS applies to letters only
     tft.drawString(s, x + kbKw() / 2, y + kh / 2, 2);
   } else {
     int f = idx - KB_FULLROWS * KB_PERROW;
     int x = f * kbFw(), y = top + KB_FULLROWS * kh;
-    uint16_t bg = cur ? COL_ACC : (f == 3 ? COL_GOOD : 0x18C3);
+    bool capsLock = (f == 2 && kbCaps);
+    uint16_t bg = cur ? COL_ACC
+                : capsLock ? 0xFD20                 // orange = CAPS locked
+                : (f == 4) ? COL_GOOD               // OK
+                : 0x18C3;
     tft.fillRect(x + 1, y + 1, kbFw() - 2, kh - 2, bg);
     tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(cur ? TFT_BLACK : TFT_WHITE, bg);
+    tft.setTextColor((cur || capsLock) ? TFT_BLACK : TFT_WHITE, bg);
     tft.drawString(KB_FN[f], x + kbFw() / 2, y + kh / 2, 2);
   }
 }
@@ -1920,7 +1693,7 @@ static void drawKbField() {
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   String shown;
-  if (kbTgt == KB_PARAM_SEARCH) shown = kbBuf;
+  if (kbTgt == KB_PARAM_SEARCH || kbTgt == KB_MESH_TEXT) shown = kbBuf;
   else { for (int i = 0; i < kbLen; i++) shown += '*'; }
   tft.drawString(shown + "_", 8, HEADER_H + 24, 2);
 }
@@ -1936,21 +1709,32 @@ static void kbSyncCursor() {
 static void kbTypeAtCursor() {
   if (kbCursor < KB_FULLROWS * KB_PERROW) {
     int r = kbCursor / KB_PERROW, c = kbCursor % KB_PERROW;
-    if (kbLen < 63) { kbBuf[kbLen++] = KB_ROWS[r][c]; kbBuf[kbLen] = 0; }
+    if (kbLen < 63) { kbBuf[kbLen++] = kbCase(KB_ROWS[r][c]); kbBuf[kbLen] = 0; }
   } else {
-    int fn = kbCursor - KB_FULLROWS * KB_PERROW;   // 0..3
+    int fn = kbCursor - KB_FULLROWS * KB_PERROW;   // 0..4  DEL SPC CAPS ESC OK
     if (fn == 0) { if (kbLen > 0) { kbBuf[--kbLen] = 0; } }        // DEL
     else if (fn == 1) { if (kbLen < 63) { kbBuf[kbLen++] = ' '; kbBuf[kbLen] = 0; } } // SPC
-    else if (fn == 2) {                                             // ESC
-      goScreen(kbTgt == KB_PARAM_SEARCH ? SCR_PALL : SCR_WIFI); return;
+    else if (fn == 2) {                                             // CAPS lock
+      kbCaps = !kbCaps;
+      kbPainted = -1;                        // the letter faces just changed
+      for (int i = 0; i < KB_FULLROWS * KB_PERROW + KB_FNKEYS; i++) drawKeyCell(i);
+      drawKbField();
+      return;
     }
-    else if (fn == 3) {                                             // OK
+    else if (fn == 3) {                                             // ESC
+      if      (kbTgt == KB_PARAM_SEARCH) goScreen(SCR_PALL);
+      else if (kbTgt == KB_MESH_TEXT)    goScreen(SCR_MESHDETAIL);
+      else                               goScreen(SCR_WIFI);
+      return;
+    }
+    else if (fn == 4) {                                             // OK
       if (kbTgt == KB_PARAM_SEARCH) {
         strncpy(pallFilter, kbBuf, sizeof(pallFilter) - 1);
         pallFilter[sizeof(pallFilter) - 1] = 0;
         goScreen(SCR_PALL);            // re-enter: re-applies the filter
         return;
       }
+      if (kbTgt == KB_MESH_TEXT) { meshUiComposeDone(kbBuf); return; }
       saveCreds(kbTargetSsid, kbBuf);
       beginConnect(kbTargetSsid, kbBuf);
       return;
@@ -2028,10 +1812,18 @@ static void drawStatus(bool force) {
   bool link   = linkUp();
   bool fix    = gcsFix && (millis() - gcsFixMs) <= 3500;
   int  pct    = battPct();
+  bool radio  = meshUiRadioOn();               // Meshtastic up? -> the LoRa badge
 
-  // geometry + the final (trimmed) ssid text are needed by the change gate too
-  int satX = (SCREEN_W - 76) - tft.textWidth("TLM", 2) - 22;   // 16 px icon + 6 px gap
-  int ssidMax = (satX - 6) - 86;
+  // Right-hand cluster, measured RIGHT-TO-LEFT at runtime so nothing can collide:
+  //   [battery] [Wi/Fi stacked] [TLM] [LoRa] [GPS]      then the SSID up to gpsLeft
+  // WiFi is stacked vertically ("Wi" over "Fi") to buy back the width the GPS and
+  // LoRa labels need.
+  const int gap = 5;                                       // space between the right-hand labels
+  int wifiR = (SCREEN_W - 4) - 26 - 12;                    // clear the battery body (a bit more air)
+  int tlmR  = wifiR  - (int)tft.textWidth("WiFi", 1) - gap;
+  int loraR = tlmR   - (int)tft.textWidth("TLM", 2) - gap;
+  int gpsR  = loraR  - (int)tft.textWidth("LoRa", 1) - gap;
+  int ssidMax = (gpsR - (int)tft.textWidth("GPS", 1) - 10) - 86;
   String ssid;
   if (wifiUp) {
     ssid = WiFi.SSID();
@@ -2048,16 +1840,17 @@ static void drawStatus(bool force) {
   // used to be a visible 8 Hz blink of the whole bar. Cache every input and
   // return without touching the SPI bus when nothing changed.
   static uint32_t sGen = 0;
-  static bool sLink = false, sTlm = false, sWifi = false, sFix = false, sChg = false;
+  static bool sLink = false, sTlm = false, sWifi = false, sFix = false, sChg = false, sRadio = false;
   static int sPct = -1;
   static String sSsid;
   if (force) uiGen++;                           // screen was cleared underneath
   if (sGen == uiGen && link == sLink && tlmUp == sTlm && wifiUp == sWifi &&
-      fix == sFix && gcsCharging == sChg && pct == sPct && ssid == sSsid) {
+      fix == sFix && gcsCharging == sChg && pct == sPct && ssid == sSsid &&
+      radio == sRadio) {
     return;                                     // nothing changed: no SPI at all
   }
   sGen = uiGen; sLink = link; sTlm = tlmUp; sWifi = wifiUp;
-  sFix = fix; sChg = gcsCharging; sPct = pct; sSsid = ssid;
+  sFix = fix; sChg = gcsCharging; sPct = pct; sSsid = ssid; sRadio = radio;
 
   tft.fillRect(0, 0, SCREEN_W, HEADER_H, TFT_DARKGREY);
   tft.setTextDatum(TL_DATUM);
@@ -2070,18 +1863,34 @@ static void drawStatus(bool force) {
   // GCS battery icon (far right)
   drawBattIcon(SCREEN_W - 4, HEADER_H / 2);
 
-  // right side: wifi + telemetry (shifted left to clear the battery icon)
-  tft.setTextDatum(TR_DATUM);
+  // right side: telemetry, then WiFi stacked vertically, then the GPS / LoRa
+  // status labels.  All of them are plain red/green text - no icons, no amber.
+  // TLM is drawn LEFT-aligned inside a fixed-width field so the "--" placeholder
+  // starts where "TLM" starts instead of floating over to the right.
+  tft.setTextDatum(TL_DATUM);
   tft.setTextColor(tlmUp ? COL_GOOD : TFT_SILVER, TFT_DARKGREY);
-  tft.drawString(tlmUp ? "TLM" : "--", SCREEN_W - 76, 4, 2);
-  tft.setTextColor(wifiUp ? COL_ACC : COL_BAD, TFT_DARKGREY);
-  tft.drawString(wifiUp ? "WiFi" : "----", SCREEN_W - 36, 4, 2);
+  // TLM: a fixed-width field so the "--" placeholder cannot shift the layout.
+  // The placeholder is CENTRED inside it, which is what keeps the gaps to LoRa
+  // and to WiFi identical whether telemetry is present or not.
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(tlmUp ? COL_GOOD : TFT_SILVER, TFT_DARKGREY);
+  const char *tlmS = tlmUp ? "TLM" : "--";
+  int tlmL  = tlmR - (int)tft.textWidth("TLM", 2);
+  int tlmIn = ((int)tft.textWidth("TLM", 2) - (int)tft.textWidth(tlmS, 2)) / 2;
+  tft.drawString(tlmS, tlmL + tlmIn, 4, 2);
 
-  // satellite fix indicator, immediately left of the TLM label (satX was
-  // measured above so it can never collide with the font-2 text next to it).
-  // Premade bitmap: blue = locked, red = dropped/stale
-  uint16_t ic = fix ? TFT_BLUE : COL_BAD;
-  tft.drawXBitmap(satX, 4, SAT_ICON16, 16, 16, ic);
+  tft.setTextDatum(TR_DATUM);
+  // WiFi, horizontal again but still font 1 (smaller than TLM's font 2)
+  tft.setTextColor(wifiUp ? COL_GOOD : COL_BAD, TFT_DARKGREY);
+  tft.drawString("WiFi", wifiR, 8, 1);
+
+  // GPS: green with a fix, red without
+  tft.setTextColor(fix ? COL_GOOD : COL_BAD, TFT_DARKGREY);
+  tft.drawString("GPS", gpsR, 8, 1);
+
+  // LoRa / Meshtastic: green when the radio is up, red when it is off
+  tft.setTextColor(radio ? COL_GOOD : COL_BAD, TFT_DARKGREY);
+  tft.drawString("LoRa", loraR, 8, 1);
 
   // connected ssid (already trimmed to fit above)
   tft.setTextDatum(TL_DATUM);
@@ -2202,13 +2011,14 @@ static void drawKeys() {   // full paint - entry only (goScreen cleared the scre
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(COL_ACC, TFT_BLACK);
   String title;
-  if (kbTgt == KB_PARAM_SEARCH) title = "Search params";
+  if      (kbTgt == KB_PARAM_SEARCH) title = "Search params";
+  else if (kbTgt == KB_MESH_TEXT)    title = kbTitle;
   else { title = "Pass: "; title += kbTargetSsid; }
   if (title.length() > 30) title = title.substring(0, 30) + "..";
   tft.drawString(title, 4, HEADER_H + 2, 2);
 
   drawKbField();
-  for (int i = 0; i < KB_FULLROWS * KB_PERROW + 4; i++) drawKeyCell(i);
+  for (int i = 0; i < KB_FULLROWS * KB_PERROW + KB_FNKEYS; i++) drawKeyCell(i);
 
   tft.setTextDatum(BL_DATUM);
   tft.setTextColor(COL_MUTED, TFT_BLACK);
@@ -2247,24 +2057,25 @@ static void drawSettings() {
   tft.fillRect(0, HEADER_H + 2, 220, 18, TFT_BLACK);   // title strip clears on theme switch
   tft.setTextColor(COL_ACC, TFT_BLACK);
   tft.drawString("Settings", 4, HEADER_H + 2, 2);
-  String lbl[8];
+  String lbl[9];
   lbl[0] = "Network  >";
   lbl[1] = "LEDs  >";
   lbl[2] = briEdit ? (String("Brightness: ") + briLevel + "%  adjust")
                    : (String("Brightness: ") + briLevel + "%");
   lbl[3] = String("Dark mode: ") + (gDark ? "ON" : "OFF");
   lbl[4] = String("Auto-dim (2 min): ") + (autoDim ? "ON" : "OFF");
-  lbl[5] = "MSC mode";
-  lbl[6] = "Info";
-  lbl[7] = "Back";
-  int top = HEADER_H + 22, y = top;
-  for (int i = 0; i < 8; i++) {
+  lbl[5] = "Power";
+  lbl[6] = "MSC mode";
+  lbl[7] = "Info";
+  lbl[8] = "Back";
+  int top = HEADER_H + 20, y = top;
+  for (int i = 0; i < 9; i++) {                       // 9 rows: 20 px pitch
     bool cur = (i == setSel);
-    tft.fillRect(2, y, SCREEN_W - 4, 20, cur ? COL_LINE : TFT_BLACK);
-    tft.setTextColor(cur ? TFT_WHITE : (i == 7 ? COL_MUTED : TFT_SILVER), cur ? COL_LINE : TFT_BLACK);
+    tft.fillRect(2, y, SCREEN_W - 4, 18, cur ? COL_LINE : TFT_BLACK);
+    tft.setTextColor(cur ? TFT_WHITE : (i == 8 ? COL_MUTED : TFT_SILVER), cur ? COL_LINE : TFT_BLACK);
     if (i == 2 && briEdit) tft.setTextColor(cur ? TFT_BLACK : COL_ACC, cur ? COL_ACC : TFT_BLACK);
-    tft.drawString(lbl[i], 10, y + 2, 2);
-    y += 22;
+    tft.drawString(lbl[i], 10, y + 1, 2);
+    y += 20;
   }
   tft.setTextDatum(BL_DATUM);
   tft.setTextColor(COL_MUTED, TFT_BLACK);
@@ -2287,12 +2098,12 @@ static void drawInfo() {
                  ? (String(gcsBattV, 2) + " V  " + String(battPct()) + "%  1S" +
                     (gcsCharging ? String("  charging") : String("")))
                  : String("no data");
-  String link = linkUp() ? String("up") : String("down");
   uint32_t up = millis() / 1000;
   String uptime = String(up / 3600) + "h " + String((up / 60) % 60) + "m " +
                   String(up % 60) + "s";
   String app = String(ESP.getSketchSize() / 1024) + " KB (" +
-               String((uint32_t)((ESP.getSketchSize() * 100ULL) / 1310720ULL)) + "%)";
+               String((uint32_t)((ESP.getSketchSize() * 100ULL) /
+                        (uint32_t)(ESP.getSketchSize() + ESP.getFreeSketchSpace()))) + "%)";
 
   const int x0 = 6, x1 = 116;
   int y = HEADER_H + 24;
@@ -2312,10 +2123,11 @@ static void drawInfo() {
   row("Arduino",     ESP.getCoreVersion());
   row("App",         app);
   row("Free heap",   String(ESP.getFreeHeap() / 1024) + " KB");
-  row("Coprocessor", "RP2040 (Pico) @115200");
-  row("Link",        link + (gcsFix ? String(", GPS ") + String(gcsSats) + "sat"
-                                     : String(", GPS no fix")));
-  row("GPS",         "u-blox M6 Neo, UART 9600");
+  row("IO board",    String("ESP32-S3 GCSio ") + (linkUp() ? "up" : "down"));
+  row("GPS",         gcsFix ? String("u-blox M6 Neo  ") + String(gcsSats) + "sat hdop" +
+                              String(gcsHdop, 1)
+                            : String("u-blox M6 Neo  no fix"));
+  row("Radio",       meshUiState());
   row("GCS battery", bat);
   row("WiFi",        wifi);
   row("Uptime",      uptime);
@@ -2323,6 +2135,44 @@ static void drawInfo() {
   tft.setTextDatum(BL_DATUM);
   tft.setTextColor(COL_MUTED, TFT_BLACK);
   tft.drawString("rot:-  hold:back", 4, SCREEN_H - 2, 1);
+  tft.setTextDatum(TL_DATUM);
+}
+
+// ---- Power page: what the IO board's INA219 is actually seeing --------------
+// Numbers come from the S3's `pwr:` line, one per 5 s.  Deliberately shows BOTH
+// the compensated pack voltage and the raw INA219 bus voltage, because the
+// difference is I*Rshunt (the 0.1R shunt's own drop) - which is the fastest way
+// to sanity-check the current reading.
+static void drawPower(bool force) {
+  (void)force;
+  tft.setTextDatum(TL_DATUM);
+  tft.fillRect(0, HEADER_H + 2, 200, 18, TFT_BLACK);
+  tft.setTextColor(COL_ACC, TFT_BLACK);
+  tft.drawString("Power", 4, HEADER_H + 2, 2);
+
+  bool live = pwrMs && (millis() - pwrMs) < 15000;   // the S3 reports every 5 s
+  int  pct  = battPct();
+  uint16_t pc = pct >= 50 ? COL_GOOD : (pct >= 20 ? COL_ACC : COL_BAD);
+
+  int y = HEADER_H + 26;
+  auto row = [&](const char *k, const String &v, uint16_t c) {
+    tft.setTextColor(COL_MUTED, TFT_BLACK);
+    tft.drawString(k, 6, y, 1);
+    tft.setTextColor(c, TFT_BLACK);
+    tft.drawString(v, 120, y, 2);
+    y += 26;
+  };
+  row("Battery (terminal)",  live ? String(pwrVcomp, 3) + " V" : String("--"), TFT_SILVER);
+  row("INA219 bus (raw)",    live ? String(pwrVraw, 3)  + " V" : String("--"), TFT_SILVER);
+  row("Sag-corrected (OCV)", live ? String(pwrVocv, 3)  + " V" : String("--"), COL_GOOD);
+  row("Current used",        live ? String(pwrIBat) + " mA"    : String("--"), COL_ACC);
+  row("Charging current",    live ? String(pwrIChg) + " mA"    : String("--"), COL_GOOD);
+  row("Battery",             live ? String(pct) + " %"         : String("--"), pc);
+
+  tft.setTextDatum(BL_DATUM);
+  tft.setTextColor(COL_MUTED, TFT_BLACK);
+  tft.drawString(live ? "from the IO board INA219   hold:back"
+                      : "no data from the IO board   hold:back", 4, SCREEN_H - 2, 1);
   tft.setTextDatum(TL_DATUM);
 }
 
@@ -3860,6 +3710,9 @@ static void handleTap(int16_t x, int16_t y) {
     goScreen(SCR_MENU); return;
   }
   if (scr == SCR_SPLASH)   { goScreen(SCR_WIFI); return; }
+  if (scr == SCR_MESH || scr == SCR_MESHDETAIL || scr == SCR_MESHTHREAD) {
+    if (meshUiTouch(x, y)) return;                      // the module handled the tap
+  }
   if (scr == SCR_KNOWN) {
     int listTop = HEADER_H + 20;
     if (y < listTop) return;
@@ -3883,9 +3736,9 @@ static void handleTap(int16_t x, int16_t y) {
     return;
   }
   if (scr == SCR_SETTINGS) {
-    int top = HEADER_H + 22;
-    int i = (y - top) / 22;
-    if (i >= 0 && i < 8) { setSel = i; settingsActivate(); }
+    int top = HEADER_H + 20;                 // mirrors drawSettings' 20 px pitch
+    int i = (y - top) / 20;
+    if (i >= 0 && i < 9) { setSel = i; settingsActivate(); }
     return;
   }
   if (scr == SCR_NET) {
@@ -3966,7 +3819,7 @@ static void handleTap(int16_t x, int16_t y) {
       kbCursor = r * KB_PERROW + c;
       kbTypeAtCursor();
     } else if (r == KB_FULLROWS) {
-      int f = x / (SCREEN_W / 4); if (f > 3) f = 3;
+      int f = x / (SCREEN_W / KB_FNKEYS); if (f > KB_FNKEYS - 1) f = KB_FNKEYS - 1;
       kbCursor = KB_FULLROWS * KB_PERROW + f;
       kbTypeAtCursor();
     }
@@ -4008,10 +3861,35 @@ static void pollTouch() {
 }
 
 // ==========================================================================
+// services the screen modules (src/mesh_ui.cpp) borrow from this file
+// ==========================================================================
+// Declared in src/cyd_ui.h; they exist so a module can draw and navigate
+// without main.cpp having to hand anything over at runtime.
+void uiGoScreen(Screen s) { goScreen(s); }
+void uiDrawStatus(bool f) { drawStatus(f); }
+void uiSendLink(const char *line) { Serial1.println(line); }
+Screen uiCurrentScreen() { return scr; }
+
+// open the on-screen keyboard for a mesh message: the OK key routes the text
+// back into the module (meshUiComposeDone), ESC returns to the node detail.
+void uiComposeOpen(const char *title, const char *initial) {
+  strncpy(kbTitle, title ? title : "", sizeof(kbTitle) - 1);
+  kbTitle[sizeof(kbTitle) - 1] = 0;
+  strncpy(kbBuf, initial ? initial : "", sizeof(kbBuf) - 1);
+  kbBuf[sizeof(kbBuf) - 1] = 0;
+  kbLen = (int)strlen(kbBuf);
+  kbCursor = 0;
+  kbTgt = KB_MESH_TEXT;
+  kbPainted = -1;                       // repaint every key cell on entry
+  goScreen(SCR_KEYS);
+}
+
+// ==========================================================================
 // Arduino entry points
 // ==========================================================================
 void setup() {
   Serial.begin(115200);
+  btStop();                    // the CYD has no use for Bluetooth - keep the controller down
   tlmMux = xSemaphoreCreateMutex();   // guards shared telemetry across cores
   delay(200);
   Serial.println("\n[CYD GCS] starting...");
@@ -4032,19 +3910,46 @@ void setup() {
   if (!ledcAttach(TFT_BL, 25000, 8)) Serial.println("[BL] ledcAttach failed");
   tft.setTextDatum(TL_DATUM);
 
-  tft.fillScreen(TFT_NAVY);
+  // Bring the backlight up BEFORE the boot screens.  ledcAttach() leaves the pin
+  // as PWM at duty 0 - i.e. the panel is DARK - so anything drawn before
+  // applyBrightness() runs is drawn in the dark, and only the LAST frame is ever
+  // seen.  That is why the first splash appeared to be skipped entirely.
+  loadCreds();                         // briLevel / theme / networks from NVS
+  lastInputMs = millis();
+  applyBrightness();                   // honour the saved level, undim at boot
+
+  // ---- boot, phase 1: the name, half a second ------------------------------
+  // The splash is BRANDING, so it uses FIXED colours and does not follow the
+  // theme.  TFT_WHITE / TFT_BLACK / COL_SOFT are theme-swapped, and against this
+  // screen's fixed background that made the light theme draw black-on-navy -
+  // which is why both splash screens were so hard to read.
+  const uint16_t SPL_BG = 0xFFFF;    // white
+  const uint16_t SPL_FG = 0x0000;    // black
+  const uint16_t SPL_DIM = 0x7BEF;   // mid grey
+  tft.fillScreen(SPL_BG);
   tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(TFT_YELLOW, TFT_NAVY);
-  tft.drawString("CYD GCS", SCREEN_W / 2, 90, 4);
-  tft.setTextColor(TFT_WHITE, TFT_NAVY);
+  tft.setTextColor(SPL_FG, SPL_BG);
+  tft.drawString("CYD Ground Control", SCREEN_W / 2, 90, 4);
   tft.drawString("ELRS backpack HUD", SCREEN_W / 2, 128, 2);
-  tft.setTextColor(COL_SOFT, TFT_NAVY);
+  tft.setTextColor(SPL_DIM, SPL_BG);
   tft.drawString("2432S028R  " FW_VER, SCREEN_W / 2, 156, 1);
   tft.setTextDatum(TL_DATUM);
+  delay(1000);
 
-  loadCreds();
-  lastInputMs = millis();
-  applyBrightness();                   // honour saved level / undim at boot
+  // ---- boot, phase 2: the Open Source Hardware mark, half a second ----------
+  // A real bitmap (src/oshw_logo.h, generated from the OSHW artwork by
+  // genoshw.ps1) - not drawn from shapes - in black on white, the logo's own
+  // scheme.
+  tft.fillScreen(SPL_BG);
+  tft.drawXBitmap((SCREEN_W - OSHW_LOGO_W) / 2, 40, OSHW_LOGO,
+                  OSHW_LOGO_W, OSHW_LOGO_H, SPL_FG);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(SPL_FG, SPL_BG);
+  tft.drawString("Open Source Hardware", SCREEN_W / 2, 140, 2);
+  tft.setTextColor(SPL_DIM, SPL_BG);
+  tft.drawString("Harwadre REV2, mavcyd " FW_VER, SCREEN_W / 2, 164, 1);
+  tft.setTextDatum(TL_DATUM);
+  delay(500);
 
   Serial1.begin(INPUT_LINK_BAUD, SERIAL_8N1, CYD_LINK_RX, CYD_LINK_TX);
 
@@ -4184,29 +4089,9 @@ void loop() {
       }
     }       // millis gate
   }         // screens check
-  // The Meshtastic boot console: repaint (throttled) while the S3 mirrors its
-  // log to us - per-line gating in drawMeshLog keeps a burst cheap.
-  if (scr == SCR_MESHLOG) {
-    static uint32_t sGen = 0, lastMs = 0;
-    if ((mlogGen != sGen) && (uint32_t)(millis() - lastMs) > 150) {
-      sGen = mlogGen; lastMs = millis();
-      drawMeshLog(false);
-    }
-    // Never sit here forever.  The S3 switches the mirror off itself when the
-    // sequence ends, but if the radio never answers (or `ready` is missed) this
-    // still hands over instead of logging power status until the end of time.
-    if (!strcmp(mshStage, "fail") || (uint32_t)(millis() - mshLogMs) > 45000u) {
-      Serial1.println("ct62 mon off");
-      mshStarted = true;
-      mshLogoMs  = millis();
-      goScreen(SCR_MESHLOGO);
-    }
-  }
-
-  // The Meshtastic splash holds for a beat, then drops into the node list (tap
-  // or hold skips it - see onLinkClick / onLinkBack).
-  if (scr == SCR_MESHLOGO && (uint32_t)(millis() - mshLogoMs) > MSH_LOGO_MS)
-    goScreen(SCR_MESH);
+  // The Meshtastic tab's per-loop housekeeping (throttled boot-console repaint,
+  // splash timer) lives in the module now - see meshUiTick() in src/mesh_ui.cpp.
+  meshUiTick();
 
   // The alert banner is an overlay: it has to be visible on EVERY screen, not
   // just the HUD (which paints it inside drawHud).  Splash and MSC are skipped -

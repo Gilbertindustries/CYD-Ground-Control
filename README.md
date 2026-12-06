@@ -89,8 +89,19 @@ backpack:
   loop and asserts exactly that.
 * **Dark mode** — `Menu → Settings → Dark mode: ON/OFF` flips every screen between the
   dark theme (default) and a light one; the choice is stored in NVS and comes
-  back after a power cycle. The horizon gauge and navy splash keep their
-  branding in both themes.
+  back after a power cycle. The horizon gauge keeps its branding in both themes,
+  and the splash uses fixed colours of its own (below) so it looks the same
+  either way.
+* **Boot splash** — two phases, half a second each: the name and version, then
+  the **Open Source Hardware** mark. The mark is a real bitmap
+  (`src/oshw_logo.h`, generated from the OSHW artwork by `genoshw.ps1`, which
+  crops to the artwork's alpha bounding box and emits XBM) — **not** drawn from
+  shapes. Both phases use fixed colours rather than the theme, because a splash
+  written with the theme-swapped `TFT_WHITE`/`TFT_BLACK` came out black-on-navy
+  and unreadable whenever light mode was the saved theme.
+  The backlight is raised **before** the first phase — `ledcAttach()` leaves
+  `TFT_BL` at duty 0, so anything drawn before `applyBrightness()` runs is drawn
+  in the dark and only the *last* frame is ever seen.
 * **Brightness / auto-dim** — `Settings → Brightness` edits the backlight live
   (rotate ±5 %, click saves, hold cancels; stored in NVS). `Settings →
   Auto-dim (2 min)` (also saved) drops the screen to 8 % after two minutes
@@ -540,7 +551,8 @@ Pins, debounce and direction (`ENC_INVERT`) are constants at the top of
 | GPIO8 / GPIO9 | I2C | INA219 @ `0x40` (0.1 Ω shunt) is preferred for `bat:` |
 | GPIO6 | charger `/CHRG` | LTC4054, **active low** |
 | GPIO5 / GPIO41 | charger PROG | 10 k → ~100 mA each; drive high to shut a charger off |
-| GPIO43 / GPIO44 | `UART0` | the `DEBUG2` header — the `Serial` console |
+| GPIO39 / GPIO40 | `UART0` | the GPS — RX / TX, via the GPIO matrix (see below) |
+| GPIO43 / GPIO44 | — | the old `DEBUG2` header; **now unused** (UART0 moved to the GPS) |
 
 Two hardware traps the ported firmware works around:
 
@@ -562,7 +574,7 @@ and the boost run from the boost output *ahead* of `Q5`, so this MCU survives
 the toggling.
 
 It **runs automatically 4 s after boot** (`DCIR_AT_BOOT_MS`), or on demand: hold
-**SW2** for 1.5 s, type `dcir` on the console (USB or `DEBUG2`), or send it over
+**SW2** for 1.5 s, type `dcir` on the J1 USB console, or send it over
 the link. The firmware steps +5 V off/on
 `DCIR_CYCLES` times, settles `DCIR_SETTLE_MS` each way, and averages `V`/`I` from
 the INA219 (configured for 128× averaging during the measurement) to give
@@ -588,12 +600,18 @@ Read the number with these caveats:
 * toggling +5 V **power-cycles anything on `5VOUT1`** — including the CYD if that
   is how it is powered. The measurement still completes and reaches the console.
 
-### Debug console (USB + DEBUG2)
+### Debug console (USB only)
 
-Plugging the **J1** USB header into a PC gives a 115200 serial console, and the
-same log is mirrored to the **`DEBUG2`** UART header. `Serial` is the USB port
-(GPIO19/20, USB-Serial-JTAG) and `Serial0` is UART0 (GPIO43/44). USB writes are
-skipped while no host is attached, so a bare board never stalls on a full FIFO.
+Plugging the **J1** USB header into a PC gives a 115200 serial console. `Serial`
+is the USB port (GPIO19/20, USB-Serial-JTAG). USB writes are skipped while no
+host is attached, so a bare board never stalls on a full FIFO.
+
+**There is no `DEBUG2` mirror any more.** The S3 has three UARTs and this board
+wants four ports, so exactly one has to be software — and the GPS, a continuous
+9600 stream with no framing slack, was the worst possible choice for that (the
+console is the best). UART0 now drives the GPS on GPIO39/40 through the GPIO
+matrix, which leaves the `DEBUG2` header (GPIO43/44) **silent**. If you were
+using that header to watch the log, use the J1 USB port.
 
 Verbose logging is **on by default**: a status line every 2 s plus a trace of
 every line sent to the CYD. `verbose off` silences it. `help` lists everything:
@@ -611,7 +629,11 @@ every line sent to the CYD. `verbose off` silences it. `help` lists everything:
 | `ina` | INA219 raw + decoded registers, incl. the overflow flag |
 | `i2c` | scan the bus (`0x40` INA219, `0x50` EEPROM, baro header) |
 | `enc` | encoder position + switch levels |
-| `gps` | last GPS fix |
+| `gps [on\|off]` | hand UART0 to the GPS / release it |
+| `gps raw` | dump the raw NMEA for 5 s |
+| `gps raw hex` | the same dump in hex — separates a baud mismatch from dropped bytes |
+| `gps baud <rate>` | set the UART baud live (4800..115200) — no rebuild |
+| `gps psm [on\|off]` | re-send / disable the u-blox power-save config |
 | `led1` / `led2 on\|off\|pulse[:n]` | the LED connectors |
 | `buzz [ms] [freq]` | buzzer test — passive part, LEDC square wave (default 150 ms @ 2731 Hz) |
 | (buttons) | every press of the encoder switch or SW2 ticks the buzzer @ 4096 Hz, 28 ms |
@@ -727,9 +749,23 @@ input link (`msh:` lines) — the CYD never talks to the radio itself.
   held in reset the line reads `radio is held in reset` — and **clicking starts
   it**.
 * **Node list** — the app's `NODES n` strip with our own node number and the
-  radio's firmware, then one row per node it has heard:
-  `<last4> <short> <snr> dB <hops>h`, `*` = favourite, `>` marks our own. The
-  encoder scrolls and the footer shows the window (`1-9/12`).
+  radio's firmware, then one row per node it has heard. Rows are **names, not
+  ids**: `<long name> <short> <snr> dB <hops>h`, `*` = favourite, `>` marks our
+  own. The hex node id is deliberately kept off the list — it is identity, and
+  identity belongs on the detail screen. The encoder scrolls and the footer shows
+  the window (`1-9/12`).
+* **Node detail** (click a row) — the full id the way Meshtastic writes it
+  (`!a1b2c3d4`), the short name, SNR and role; **how far away it is**
+  (`direct` = 0 hops, heard by our own radio); battery % and volts when the node
+  reports `DeviceMetrics`; and a fourth line of **sensor telemetry** —
+  temperature, humidity, pressure — for any node that broadcasts
+  `EnvironmentMetrics`.
+
+Telemetry is decoded on the S3 from two different places, because Meshtastic
+splits them: `DeviceMetrics` rides along in `NodeInfo` (and again live in a
+`TELEMETRY_APP` packet), while `EnvironmentMetrics` **never appears in `NodeInfo`
+at all** and only arrives in that packet. The CYD shows what it has and hides
+the rest — a node with no sensor simply shows three lines instead of four.
 
 The numbers come from the S3 running the Meshtastic **proto** handshake
 (`ct62 proto`, above), decoding `my_info` / `metadata` / `node_info` and
@@ -869,9 +905,8 @@ symptom of exactly that is bytes arriving that are not NMEA — i.e. line-shaped
 garbage in `gps raw`.
 
 **The baud is a runtime value, not a compile-time one.** `gps on` listens at
-`gpsBaud` (9600 by default) and `gps baud <rate>` changes it live — the
-bit-banged sampler reads the variable on every byte, so nothing is rebuilt or
-even restarted:
+`gpsBaud` (9600 by default) and `gps baud <rate>` changes it live through
+`Serial0.updateBaudRate()` — nothing is rebuilt, or even restarted:
 
     gps baud 38400
     gps raw
